@@ -117,7 +117,7 @@ impl TreasuryInfoContext {
         match api.get_treasury_policy(&scope.treasury_id) {
             Ok(policy) => {
                 tracing::info!("{}", "Roles:".bold());
-                for role in &policy.roles {
+                for role in crate::roles::sorted_roles(&policy.roles) {
                     let member_count = match &role.kind {
                         serde_json::Value::Object(obj) => {
                             if let Some(serde_json::Value::Array(members)) = obj.get("Group") {
@@ -129,7 +129,11 @@ impl TreasuryInfoContext {
                         serde_json::Value::String(s) => s.clone(),
                         _ => "unknown".to_string(),
                     };
-                    tracing::info!("  {} ({})", role.name.green(), member_count);
+                    tracing::info!(
+                        "  {} ({})",
+                        crate::roles::role_display_name(&role.name).green(),
+                        member_count
+                    );
                 }
 
                 if let Some(bond) = &policy.proposal_bond {

@@ -36,8 +36,13 @@ impl MembersContext {
 
         tracing::info!("{}", format!("Members of {}", treasury_id).cyan().bold());
 
-        for role in &policy.roles {
-            tracing::info!("{}", format!("Role: {}", role.name).green().bold());
+        for role in crate::roles::sorted_roles(&policy.roles) {
+            tracing::info!(
+                "{}",
+                format!("Role: {}", crate::roles::role_display_name(&role.name))
+                    .green()
+                    .bold()
+            );
 
             match &role.kind {
                 serde_json::Value::Object(obj) => {

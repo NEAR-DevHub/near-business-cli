@@ -1,5 +1,7 @@
 use std::str::FromStr;
 
+mod bulk;
+
 use crate::api::ApiClient;
 use crate::config::{NearBusinessContext, TreasuryContext};
 use crate::recipient::{Blockchain, Destination, validate_recipient};
@@ -20,7 +22,7 @@ const NETWORK_NEAR_COM: &str = "near.com";
 /// check runs in `PaymentSendContext` either way.
 static PICKED_DESTINATION: std::sync::Mutex<Option<Destination>> = std::sync::Mutex::new(None);
 
-fn remember_destination(destination: Destination) {
+pub(crate) fn remember_destination(destination: Destination) {
     if let Ok(mut picked) = PICKED_DESTINATION.lock() {
         *picked = Some(destination);
     }
@@ -83,6 +85,16 @@ pub enum PaymentsCommand {
     #[strum_discriminants(strum(message = "send     -   Create a payment proposal"))]
     /// Create a payment proposal
     Send(PaymentSend),
+    #[strum_discriminants(strum(
+        message = "bulk     -   Pay many recipients with one proposal, from a CSV file"
+    ))]
+    /// Pay many recipients with one proposal, from a CSV file
+    Bulk(self::bulk::BulkPayment),
+    #[strum_discriminants(strum(
+        message = "enable-bulk  -   Request approval to turn on bulk payments (once per treasury)"
+    ))]
+    /// Request approval to turn on bulk payments (once per treasury)
+    EnableBulk(self::bulk::EnableBulk),
 }
 
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
@@ -99,47 +111,76 @@ pub struct PaymentSend {
 
 impl PaymentSend {
     fn input_token(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
-        let api = ApiClient::new(&context.config);
-        let assets = api.get_assets(&context.treasury_id)?;
-        let sendable: Vec<&SimplifiedToken> = assets.iter().filter(|t| is_sendable(t)).collect();
-
-        if sendable.is_empty() {
-            return Err(color_eyre::eyre::eyre!(
-                "No transferable assets available in treasury."
-            ));
-        }
-
-        // The same symbol can appear in several flavors (native NEAR vs NEAR
-        // on Intents, NEAR-chain FT vs Intents balance, …) — make each entry
-        // distinguishable and return an unambiguous selector, not the symbol.
-        let options: Vec<String> = sendable
-            .iter()
-            .map(|t| {
-                let balance = crate::assets::format_balance_human(&t.balance, t.decimals);
-                format!(
-                    "{} — {} (balance: {})",
-                    t.symbol,
-                    token_flavor_label(t),
-                    balance
-                )
-            })
-            .collect();
-
-        let selection = inquire::Select::new("Select token to send:", options.clone()).prompt()?;
-        let index = options.iter().position(|o| o == &selection).unwrap();
-        Ok(Some(token_selector(sendable[index], &sendable)))
+        prompt_treasury_token(context, "Select token to send:", is_sendable)
     }
+}
+
+/// Lets the user pick one of the treasury's tokens; returns its selector.
+pub(crate) fn prompt_treasury_token(
+    context: &TreasuryContext,
+    message: &str,
+    filter: fn(&SimplifiedToken) -> bool,
+) -> color_eyre::eyre::Result<Option<String>> {
+    let api = ApiClient::new(&context.config);
+    let assets = api.get_assets(&context.treasury_id)?;
+    let sendable: Vec<&SimplifiedToken> = assets.iter().filter(|t| is_sendable(t)).collect();
+    let offered: Vec<&SimplifiedToken> = sendable.iter().copied().filter(|t| filter(t)).collect();
+
+    if offered.is_empty() {
+        return Err(color_eyre::eyre::eyre!(
+            "No transferable assets available in treasury."
+        ));
+    }
+
+    // The same symbol can appear in several flavors (native NEAR vs NEAR
+    // on Intents, NEAR-chain FT vs Intents balance, …) — make each entry
+    // distinguishable and return an unambiguous selector, not the symbol.
+    let options: Vec<String> = offered
+        .iter()
+        .map(|t| {
+            let balance = crate::assets::format_balance_human(&t.balance, t.decimals);
+            format!(
+                "{} — {} (balance: {})",
+                t.symbol,
+                token_flavor_label(t),
+                balance
+            )
+        })
+        .collect();
+
+    let selection = inquire::Select::new(message, options.clone()).prompt()?;
+    let index = options.iter().position(|o| o == &selection).unwrap();
+    Ok(Some(token_selector(offered[index], &sendable)))
 }
 
 #[derive(Debug, Clone)]
 pub struct PaymentTokenContext {
-    global_context: near_cli_rs::GlobalContext,
-    business_config: crate::config::NearBusinessConfig,
-    treasury_id: String,
-    signer_id: near_primitives::types::AccountId,
-    token: SimplifiedToken,
-    policy: crate::types::Policy,
-    is_confidential: bool,
+    pub(crate) global_context: near_cli_rs::GlobalContext,
+    pub(crate) business_config: crate::config::NearBusinessConfig,
+    pub(crate) treasury_id: String,
+    pub(crate) signer_id: near_primitives::types::AccountId,
+    pub(crate) token: SimplifiedToken,
+    pub(crate) policy: crate::types::Policy,
+    pub(crate) is_confidential: bool,
+}
+
+impl PaymentTokenContext {
+    pub(crate) fn proposal_bond(&self) -> u128 {
+        proposal_bond(&self.policy)
+    }
+
+    /// Swaps and bulk payments spend the confidential (NEAR Intents) balance.
+    pub(crate) fn require_intents_token(&self) -> color_eyre::eyre::Result<()> {
+        if self.token.residency == TokenResidency::Intents {
+            return Ok(());
+        }
+        Err(color_eyre::eyre::eyre!(
+            "{} ({}) is not part of the confidential balance. Pick a token listed as 'Intents' in `near-business assets {}`.",
+            self.token.symbol,
+            token_flavor_label(&self.token),
+            self.treasury_id
+        ))
+    }
 }
 
 impl PaymentTokenContext {
@@ -147,6 +188,14 @@ impl PaymentTokenContext {
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         scope: &<PaymentSend as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        Self::load(previous_context, &scope.token)
+    }
+
+    /// Resolves the token and reads the treasury settings a proposal needs.
+    pub(crate) fn load(
+        previous_context: TreasuryContext,
+        token_query: &str,
     ) -> color_eyre::eyre::Result<Self> {
         let treasury_id = &previous_context.treasury_id;
         let config = &previous_context.config;
@@ -161,7 +210,7 @@ impl PaymentTokenContext {
 
         let api = ApiClient::new(config);
         let assets = api.get_assets(treasury_id)?;
-        let token = resolve_token(&assets, &scope.token)?.clone();
+        let token = resolve_token(&assets, token_query)?.clone();
 
         let policy = api.get_treasury_policy(treasury_id)?;
         let treasury_config = api.get_treasury_config(treasury_id)?;
@@ -235,89 +284,7 @@ impl PaymentDetails {
     fn input_destination_network(
         context: &PaymentTokenContext,
     ) -> color_eyre::eyre::Result<Option<String>> {
-        let token = &context.token;
-        let is_near_chain_token = matches!(token.residency, TokenResidency::Near)
-            || matches!(token.residency, TokenResidency::Ft);
-        let is_intents_token = matches!(token.residency, TokenResidency::Intents);
-
-        let mut ids: Vec<String> = Vec::new();
-        let mut labels: Vec<String> = Vec::new();
-        let mut destinations: Vec<Destination> = Vec::new();
-
-        if is_near_chain_token {
-            ids.push(NETWORK_NEAR_DIRECT.to_string());
-            labels.push("NEAR (direct transfer on the NEAR chain)".to_string());
-            destinations.push(Destination::Chain(Some(Blockchain::Near)));
-        }
-        if is_intents_token || !context.is_confidential {
-            ids.push(NETWORK_NEAR_COM.to_string());
-            labels.push("near.com (recipient's NEAR Intents balance)".to_string());
-            destinations.push(Destination::NearCom);
-        }
-
-        // Cross-chain destinations come from the 1Click bridge catalog: the
-        // entry whose networks include this token's origin asset id.
-        if let (true, Ok(origin_asset)) = (
-            is_intents_token || !context.is_confidential,
-            resolve_origin_asset(token),
-        ) {
-            let api = ApiClient::new(&context.business_config);
-            match api.get_swap_tokens() {
-                Ok(bridge) => {
-                    if let Some(asset) = find_bridge_asset(&bridge.assets, &origin_asset) {
-                        tracing::info!(
-                            target: "near_teach_me",
-                            parent: &tracing::Span::none(),
-                            "Bridge asset '{}' matched origin {} with {} destination networks",
-                            asset.name,
-                            origin_asset,
-                            asset.networks.len()
-                        );
-                        for (id, label) in
-                            bridge_destination_options(asset, &origin_asset, is_near_chain_token)
-                        {
-                            let chain = asset
-                                .networks
-                                .iter()
-                                .find(|n| n.id == id)
-                                .and_then(|n| Blockchain::from_network(&n.name));
-                            ids.push(id);
-                            labels.push(label);
-                            destinations.push(Destination::Chain(chain));
-                        }
-                    } else {
-                        tracing::info!(
-                            "{}",
-                            format!(
-                                "No bridge networks found for {} — only NEAR destinations available.",
-                                token.symbol
-                            )
-                            .dimmed()
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to fetch bridge networks: {e}");
-                }
-            }
-        }
-
-        if ids.is_empty() {
-            return Err(color_eyre::eyre::eyre!(
-                "No destination networks available for token {}",
-                token.symbol
-            ));
-        }
-        if ids.len() == 1 {
-            remember_destination(destinations[0]);
-            return Ok(Some(ids.remove(0)));
-        }
-
-        let selection =
-            inquire::Select::new("Select destination network:", labels.clone()).prompt()?;
-        let index = labels.iter().position(|l| l == &selection).unwrap();
-        remember_destination(destinations[index]);
-        Ok(Some(ids.swap_remove(index)))
+        prompt_destination_network(context)
     }
 
     fn input_receiver(_context: &PaymentTokenContext) -> color_eyre::eyre::Result<Option<String>> {
@@ -356,6 +323,93 @@ impl PaymentDetails {
     }
 }
 
+pub(crate) fn prompt_destination_network(
+    context: &PaymentTokenContext,
+) -> color_eyre::eyre::Result<Option<String>> {
+    let token = &context.token;
+    let is_near_chain_token = matches!(token.residency, TokenResidency::Near)
+        || matches!(token.residency, TokenResidency::Ft);
+    let is_intents_token = matches!(token.residency, TokenResidency::Intents);
+
+    let mut ids: Vec<String> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut destinations: Vec<Destination> = Vec::new();
+
+    if is_near_chain_token {
+        ids.push(NETWORK_NEAR_DIRECT.to_string());
+        labels.push("NEAR (direct transfer on the NEAR chain)".to_string());
+        destinations.push(Destination::Chain(Some(Blockchain::Near)));
+    }
+    if is_intents_token || !context.is_confidential {
+        ids.push(NETWORK_NEAR_COM.to_string());
+        labels.push("near.com (recipient's NEAR Intents balance)".to_string());
+        destinations.push(Destination::NearCom);
+    }
+
+    // Cross-chain destinations come from the 1Click bridge catalog: the
+    // entry whose networks include this token's origin asset id.
+    if let (true, Ok(origin_asset)) = (
+        is_intents_token || !context.is_confidential,
+        resolve_origin_asset(token),
+    ) {
+        let api = ApiClient::new(&context.business_config);
+        match api.get_swap_tokens() {
+            Ok(bridge) => {
+                if let Some(asset) = find_bridge_asset(&bridge.assets, &origin_asset) {
+                    tracing::info!(
+                        target: "near_teach_me",
+                        parent: &tracing::Span::none(),
+                        "Bridge asset '{}' matched origin {} with {} destination networks",
+                        asset.name,
+                        origin_asset,
+                        asset.networks.len()
+                    );
+                    for (id, label) in
+                        bridge_destination_options(asset, &origin_asset, is_near_chain_token)
+                    {
+                        let chain = asset
+                            .networks
+                            .iter()
+                            .find(|n| n.id == id)
+                            .and_then(|n| Blockchain::from_network(&n.name));
+                        ids.push(id);
+                        labels.push(label);
+                        destinations.push(Destination::Chain(chain));
+                    }
+                } else {
+                    tracing::info!(
+                        "{}",
+                        format!(
+                            "No bridge networks found for {} — only NEAR destinations available.",
+                            token.symbol
+                        )
+                        .dimmed()
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to fetch bridge networks: {e}");
+            }
+        }
+    }
+
+    if ids.is_empty() {
+        return Err(color_eyre::eyre::eyre!(
+            "No destination networks available for token {}",
+            token.symbol
+        ));
+    }
+    if ids.len() == 1 {
+        remember_destination(destinations[0]);
+        return Ok(Some(ids.remove(0)));
+    }
+
+    let selection = inquire::Select::new("Select destination network:", labels.clone()).prompt()?;
+    let index = labels.iter().position(|l| l == &selection).unwrap();
+    remember_destination(destinations[index]);
+    Ok(Some(ids.swap_remove(index)))
+}
+
 #[derive(Debug, Clone)]
 pub struct PaymentSendContext {
     global_context: near_cli_rs::GlobalContext,
@@ -378,13 +432,7 @@ impl PaymentSendContext {
         let is_confidential = previous_context.is_confidential;
         let api = ApiClient::new(&previous_context.business_config);
 
-        let deposit: u128 = previous_context
-            .policy
-            .proposal_bond
-            .as_deref()
-            .unwrap_or("0")
-            .parse()
-            .unwrap_or(0);
+        let deposit = previous_context.proposal_bond();
 
         // Intents tokens can't use the direct Transfer kind; "near" means the
         // 1Click withdrawal to the NEAR chain (the token's own asset id).
@@ -473,18 +521,14 @@ impl PaymentSendContext {
                 // destination asset; amounts are scaled with the
                 // destination-side decimals (they can differ, e.g. 18 vs 24).
                 let bridge = api.get_swap_tokens()?;
-                let network = find_bridge_asset(&bridge.assets, &origin_asset)
-                    .and_then(|asset| asset.networks.iter().find(|n| n.id == destination_network))
-                    .ok_or_else(|| {
-                        color_eyre::eyre::eyre!(
-                            "Destination network '{}' is not available for {} (origin {})",
-                            destination_network,
-                            token.symbol,
-                            origin_asset
-                        )
-                    })?;
+                let network = find_destination_network(
+                    &bridge.assets,
+                    token,
+                    &origin_asset,
+                    destination_network,
+                )?;
                 (
-                    network.id.clone(),
+                    network.routing_id().to_string(),
                     "DESTINATION_CHAIN",
                     network.decimals,
                     Destination::Chain(Blockchain::from_network(&network.name)),
@@ -557,77 +601,53 @@ impl PaymentSendContext {
 
 impl From<PaymentSendContext> for near_cli_rs::commands::ActionContext {
     fn from(item: PaymentSendContext) -> Self {
-        let treasury_id = item.treasury_id.clone();
-        let description = item.description.clone();
-        let kind = item.kind.clone();
-        let deposit = item.deposit;
-        let signer_id = item.signer_id.clone();
-
-        let get_prepopulated_transaction_after_getting_network_callback:
-            near_cli_rs::commands::GetPrepopulatedTransactionAfterGettingNetworkCallback =
-        {
-            std::sync::Arc::new(move |_network_config| {
-                let args = serde_json::json!({
-                    "proposal": {
-                        "description": description,
-                        "kind": kind,
-                    }
-                });
-                let args_bytes = serde_json::to_vec(&args)
-                    .map_err(|e| color_eyre::eyre::eyre!("Failed to serialize args: {}", e))?;
-
-                let receiver_id: near_primitives::types::AccountId = treasury_id
-                    .parse()
-                    .map_err(|e| color_eyre::eyre::eyre!("Invalid treasury ID: {}", e))?;
-
-                tracing::info!(
-                    target: "near_teach_me",
-                    parent: &tracing::Span::none(),
-                    "add_proposal args:\n{}",
-                    serde_json::to_string_pretty(&args).unwrap_or_default()
-                );
-
-                Ok(near_cli_rs::commands::PrepopulatedTransaction {
-                    signer_id: signer_id.clone(),
-                    receiver_id,
-                    actions: vec![near_primitives::transaction::Action::FunctionCall(
-                        Box::new(near_primitives::action::FunctionCallAction {
-                            method_name: "add_proposal".to_string(),
-                            args: args_bytes,
-                            gas: near_primitives::types::Gas::from_teragas(270),
-                            deposit: near_token::NearToken::from_yoctonear(deposit),
-                        }),
-                    )],
-                })
-            })
-        };
-
-        Self {
+        let body = (item.description, item.kind);
+        crate::proposal::ProposalRequest {
             global_context: item.global_context,
-            interacting_with_account_ids: vec![item.signer_id],
-            get_prepopulated_transaction_after_getting_network_callback,
-            on_before_signing_callback: std::sync::Arc::new(
-                |_unsigned_transaction, _network_config| Ok(()),
-            ),
-            on_before_sending_transaction_callback: std::sync::Arc::new(
-                |_signed_transaction, _network_config| Ok(String::new()),
-            ),
-            on_after_sending_transaction_callback: std::sync::Arc::new(
-                |_outcome, _network_config| Ok(()),
-            ),
-            sign_as_delegate_action: true,
-            on_sending_delegate_action_callback: Some(crate::relay::build_relay_callback(
-                item.business_config,
-                item.treasury_id,
-                Some("payment".to_string()),
-                None,
-            )),
+            config: item.business_config,
+            treasury_id: item.treasury_id,
+            signer_id: item.signer_id,
+            deposit: item.deposit,
+            proposal_type: Some("payment"),
+            build: std::sync::Arc::new(move || Ok(body.clone())),
+            before_relay: None,
         }
+        .into()
+    }
+}
+
+/// Bond attached to `add_proposal`, in yoctoNEAR.
+pub(crate) fn proposal_bond(policy: &crate::types::Policy) -> u128 {
+    policy
+        .proposal_bond
+        .as_deref()
+        .and_then(|bond| bond.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Not an error, as in the web app: funds may arrive before the approval.
+pub(crate) fn warn_low_balance(token: &SimplifiedToken, needed: &num_bigint::BigUint) {
+    let crate::types::Balance::Standard { total, .. } = &token.balance else {
+        return;
+    };
+    if total
+        .parse::<num_bigint::BigUint>()
+        .is_ok_and(|total| &total < needed)
+    {
+        tracing::warn!(
+            "{}",
+            format!(
+                "Not enough {} right now (balance: {}). Add funds before the request is approved.",
+                token.symbol,
+                crate::assets::format_balance_human(&token.balance, token.decimals)
+            )
+            .yellow()
+        );
     }
 }
 
 /// Only liquid balances can be sent as payments; lockup/staked rows cannot.
-fn is_sendable(token: &SimplifiedToken) -> bool {
+pub(crate) fn is_sendable(token: &SimplifiedToken) -> bool {
     matches!(
         token.residency,
         TokenResidency::Near | TokenResidency::Ft | TokenResidency::Intents
@@ -646,7 +666,7 @@ fn residency_tag(residency: &TokenResidency) -> &'static str {
 }
 
 /// Human-readable flavor for the token selection list.
-fn token_flavor_label(token: &SimplifiedToken) -> String {
+pub(crate) fn token_flavor_label(token: &SimplifiedToken) -> String {
     match token.residency {
         TokenResidency::Near => "native, on NEAR".to_string(),
         TokenResidency::Ft => format!(
@@ -673,7 +693,7 @@ fn token_flavor_label(token: &SimplifiedToken) -> String {
 /// Shortest unambiguous CLI selector for a token among its siblings:
 /// plain symbol when unique, `SYMBOL@flavor` when the symbol repeats across
 /// residencies, the contract id as a last resort.
-fn token_selector(token: &SimplifiedToken, all: &[&SimplifiedToken]) -> String {
+pub(crate) fn token_selector(token: &SimplifiedToken, all: &[&SimplifiedToken]) -> String {
     let same_symbol = all
         .iter()
         .filter(|t| t.symbol.eq_ignore_ascii_case(&token.symbol))
@@ -700,7 +720,7 @@ fn token_selector(token: &SimplifiedToken, all: &[&SimplifiedToken]) -> String {
 /// 1. contract id, with or without the `nep141:` prefix (always unambiguous)
 /// 2. `SYMBOL@flavor` where flavor is `near` | `ft` | `intents`
 /// 3. plain symbol — only when the treasury holds a single flavor of it
-fn resolve_token<'a>(
+pub(crate) fn resolve_token<'a>(
     assets: &'a [SimplifiedToken],
     query: &str,
 ) -> color_eyre::eyre::Result<&'a SimplifiedToken> {
@@ -800,7 +820,7 @@ fn resolve_token<'a>(
 /// Map a treasury token to its 1Click intents origin asset id, mirrors
 /// the web app's `classifyPaymentToken().intentsOriginAsset`. Native NEAR is keyed
 /// off residency (wrapped NEAR FT rows also carry the "NEAR" symbol).
-fn resolve_origin_asset(token: &SimplifiedToken) -> color_eyre::eyre::Result<String> {
+pub(crate) fn resolve_origin_asset(token: &SimplifiedToken) -> color_eyre::eyre::Result<String> {
     if matches!(token.residency, TokenResidency::Near) {
         return Ok("nep141:wrap.near".to_string());
     }
@@ -835,7 +855,7 @@ fn normalize_near_asset_id(value: &str) -> String {
 /// out when the direct-transfer option already covers it (NEAR-chain tokens),
 /// and kept for NEAR Intents tokens (every confidential balance), which reach
 /// a NEAR account only through a 1Click withdrawal.
-fn bridge_destination_options(
+pub(crate) fn bridge_destination_options(
     asset: &crate::types::BridgeAsset,
     origin_asset: &str,
     has_direct_near_option: bool,
@@ -861,7 +881,7 @@ fn bridge_destination_options(
         .collect()
 }
 
-fn find_bridge_asset<'a>(
+pub(crate) fn find_bridge_asset<'a>(
     assets: &'a [crate::types::BridgeAsset],
     origin_asset: &str,
 ) -> Option<&'a crate::types::BridgeAsset> {
@@ -874,10 +894,29 @@ fn find_bridge_asset<'a>(
     })
 }
 
+/// The catalog row a payment of `token` is delivered through.
+pub(crate) fn find_destination_network<'a>(
+    assets: &'a [crate::types::BridgeAsset],
+    token: &SimplifiedToken,
+    origin_asset: &str,
+    destination_network: &str,
+) -> color_eyre::eyre::Result<&'a crate::types::BridgeNetwork> {
+    find_bridge_asset(assets, origin_asset)
+        .and_then(|asset| asset.networks.iter().find(|n| n.id == destination_network))
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "Destination network '{}' is not available for {} (origin {})",
+                destination_network,
+                token.symbol,
+                origin_asset
+            )
+        })
+}
+
 /// Validate a human-entered amount: a plain positive decimal number,
 /// strictly greater than zero. Anything else ("", "0", "all", "1e5", "-1",
 /// "1,5", …) is rejected with a clear message.
-fn validate_amount(input: &str) -> Result<(), String> {
+pub(crate) fn validate_amount(input: &str) -> Result<(), String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("Amount is required".to_string());
@@ -902,7 +941,11 @@ fn validate_amount(input: &str) -> Result<(), String> {
 }
 
 /// Parse a human amount (e.g. "0.5") into a raw integer string at `decimals`.
-fn normalize_amount(amount: &str, symbol: &str, decimals: u8) -> color_eyre::eyre::Result<String> {
+pub(crate) fn normalize_amount(
+    amount: &str,
+    symbol: &str,
+    decimals: u8,
+) -> color_eyre::eyre::Result<String> {
     // Re-validate here: amounts passed as CLI arguments skip the interactive
     // prompt validator.
     validate_amount(amount).map_err(|e| color_eyre::eyre::eyre!(e))?;
@@ -941,7 +984,7 @@ fn resolve_token_id(token: &SimplifiedToken) -> color_eyre::eyre::Result<String>
 
 /// Replicates the web app's `encodeToMarkdown`: "* Key Name: value" pairs joined with
 /// " <br>", empty values skipped. Keys are passed already human-readable.
-fn encode_to_markdown(pairs: &[(&str, &str)]) -> String {
+pub(crate) fn encode_to_markdown(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
         .filter(|(_, value)| !value.is_empty())
@@ -972,6 +1015,18 @@ fn readable_key(key: &str) -> String {
     result
 }
 
+/// Quote deadline. The deposit address must stay valid until the proposal can
+/// no longer be approved, so it follows the proposal voting period.
+pub(crate) fn quote_deadline(policy: &crate::types::Policy) -> String {
+    let deadline_ms = policy
+        .proposal_period
+        .as_deref()
+        .and_then(|p| p.parse::<u64>().ok())
+        .map(|nanos| nanos / 1_000_000)
+        .unwrap_or(7 * 24 * 60 * 60 * 1000); // default DAO proposal period (7 days)
+    (chrono::Utc::now() + chrono::Duration::milliseconds(deadline_ms as i64)).to_rfc3339()
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(name = "Requesting 1Click quote ...", skip_all)]
 fn request_quote(
@@ -985,15 +1040,7 @@ fn request_quote(
     raw_amount: &str,
     receiver: &str,
 ) -> color_eyre::eyre::Result<serde_json::Value> {
-    // The deposit address must stay valid until the proposal can no longer be
-    // approved, so the quote deadline follows the proposal voting period.
-    let deadline_ms = policy
-        .proposal_period
-        .as_deref()
-        .and_then(|p| p.parse::<u64>().ok())
-        .map(|nanos| nanos / 1_000_000)
-        .unwrap_or(7 * 24 * 60 * 60 * 1000); // default DAO proposal period (7 days)
-    let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(deadline_ms as i64);
+    let deadline = quote_deadline(policy);
 
     let quote_request = serde_json::json!({
         "daoId": treasury_id,
@@ -1007,7 +1054,7 @@ fn request_quote(
         "refundType": deposit_type,
         "recipient": receiver,
         "recipientType": recipient_type,
-        "deadline": deadline.to_rfc3339(),
+        "deadline": deadline,
         "quoteWaitingTimeMs": 0,
         "isPayment": true,
         "dry": false,
@@ -1046,7 +1093,7 @@ fn request_quote(
 /// signature from the execution result and auto-submits the stored intent to
 /// 1Click, which performs the actual transfer.
 #[tracing::instrument(name = "Building confidential proposal ...", skip_all)]
-fn build_confidential_proposal(
+pub(crate) fn build_confidential_proposal(
     api: &ApiClient,
     treasury_id: &str,
     quote: &serde_json::Value,
@@ -1074,13 +1121,6 @@ fn build_confidential_proposal(
         .ok_or_else(|| color_eyre::eyre::eyre!("No payloadHash in generate-intent response"))?;
 
     let domain_id = mpc_domain_id(&intent_response);
-    let signer_args = v1_signer_sign_args(treasury_id, payload_hash, domain_id);
-
-    let args_base64 = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        serde_json::to_string(&signer_args)?.as_bytes(),
-    );
-
     let description = encode_to_markdown(&[
         ("proposal_action", "confidential"),
         (
@@ -1089,19 +1129,7 @@ fn build_confidential_proposal(
         ),
     ]);
 
-    let kind = serde_json::json!({
-        "FunctionCall": {
-            "receiver_id": "v1.signer",
-            "actions": [
-                {
-                    "method_name": "sign",
-                    "args": args_base64,
-                    "deposit": "1",
-                    "gas": V1_SIGNER_GAS,
-                }
-            ]
-        }
-    });
+    let kind = v1_signer_kind(treasury_id, payload_hash, domain_id)?;
 
     tracing::info!(
         target: "near_teach_me",
@@ -1120,7 +1148,7 @@ fn build_confidential_proposal(
 
 /// EdDSA domain on `v1.signer` for treasuries created before the MPC key
 /// rotation. Mirrors the web app's `MPC_EDDSA_DOMAIN_LEGACY`.
-const MPC_EDDSA_DOMAIN_LEGACY: u64 = 1;
+pub(crate) const MPC_EDDSA_DOMAIN_LEGACY: u64 = 1;
 
 /// The `v1.signer` domain the treasury's MPC key was registered with.
 ///
@@ -1134,6 +1162,29 @@ fn mpc_domain_id(intent_response: &serde_json::Value) -> u64 {
         .get("mpcDomainId")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(MPC_EDDSA_DOMAIN_LEGACY)
+}
+
+/// Proposal kind asking `v1.signer` to sign a NEP-413 payload hash with the
+/// treasury's MPC key.
+pub(crate) fn v1_signer_kind(
+    treasury_id: &str,
+    payload_hash: &str,
+    domain_id: u64,
+) -> color_eyre::eyre::Result<serde_json::Value> {
+    let args_base64 = json_to_base64(&v1_signer_sign_args(treasury_id, payload_hash, domain_id))?;
+    Ok(serde_json::json!({
+        "FunctionCall": {
+            "receiver_id": "v1.signer",
+            "actions": [
+                {
+                    "method_name": "sign",
+                    "args": args_base64,
+                    "deposit": "1",
+                    "gas": V1_SIGNER_GAS,
+                }
+            ]
+        }
+    }))
 }
 
 /// Arguments for `v1.signer` `sign` over a NEP-413 payload hash.
@@ -1290,7 +1341,7 @@ fn json_to_base64(value: &serde_json::Value) -> color_eyre::eyre::Result<String>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn near_bridge_asset() -> crate::types::BridgeAsset {
@@ -1299,11 +1350,16 @@ mod tests {
             name: name.to_string(),
             symbol: "NEAR".to_string(),
             decimals,
+            chain_id: String::new(),
+            balance_asset_id: None,
+            quote_asset_id: None,
+            holding_only: false,
             min_deposit_amount: None,
             min_withdrawal_amount: None,
         };
         crate::types::BridgeAsset {
             id: "near".to_string(),
+            asset_name: Some("NEAR".to_string()),
             name: "NEAR Protocol".to_string(),
             networks: vec![
                 network("nep141:wrap.near", "near", 24),
@@ -1347,7 +1403,7 @@ mod tests {
         );
     }
 
-    fn token(
+    pub(crate) fn token(
         symbol: &str,
         residency: TokenResidency,
         contract_id: Option<&str>,

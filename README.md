@@ -1,6 +1,6 @@
 # Near Business CLI
 
-Manage your confidential [Near Business](https://business.near.com) treasuries from the command line: view assets, members and activity, create payment requests, and vote on requests.
+Manage your confidential [Near Business](https://business.near.com) treasuries from the command line: view assets, members and activity, get deposit addresses, request payments, bulk payments, swaps and limit orders, and vote on requests.
 
 ## Install
 
@@ -68,6 +68,19 @@ near-business requests <treasury> view <request-id>
 
 `<treasury>` is the treasury's account id, e.g. `acme.sputnik-dao.near`.
 
+`members` and `treasury info` use the role names of the web app: **Governance** (members and settings), **Requestor** (creates payment requests) and **Financial** (approves them).
+
+### Get a deposit address
+
+```sh
+near-business deposit <treasury> <token> network <network>
+```
+
+- `<token>`: a symbol, e.g. `USDC`.
+- `<network>`: the network the deposit is sent on, e.g. `base`, `solana`, `near` or `bnb-smart-chain`. Use `near.com` for a deposit from another near.com account.
+
+The CLI prints the address, plus the memo and the minimum amount when there is one. If it prints a memo, the deposit must include it.
+
 ### Create and vote on requests
 
 Commands that change the treasury do not move funds directly. They create a request (a DAO proposal) or vote on one, and nothing happens until enough approvers approve it. Every such command ends with the same tail:
@@ -97,6 +110,57 @@ Example, 0.1 NEAR to `frol.near`'s near.com balance:
 
 ```sh
 near-business payments acme.sputnik-dao.near send NEAR details 0.1 near.com nearcom:frol.near 'Test payment' \
+  network-config mainnet sign-with-access-key-file ~/.near-credentials/implicit/<account-id>.json send
+```
+
+Pay many recipients with one request, up to 500:
+
+```sh
+near-business payments <treasury> bulk <token> details <csv-file> <destination-network> '<description>' \
+  network-config mainnet sign-with-access-key-file <key-file> send
+```
+
+The CSV file has one `recipient,amount` row per payment and an optional header:
+
+```csv
+recipient,amount
+nearcom:alice.near,10
+nearcom:bob.near,"1,000.50"
+```
+
+Amounts are what each recipient receives; the treasury pays the network fees on top. If any row is invalid, the CLI lists every problem and creates nothing. A treasury must have bulk payments turned on. If the CLI says they are not, request it once and get the request approved:
+
+```sh
+near-business payments <treasury> enable-bulk network-config mainnet sign-with-access-key-file <key-file> send
+```
+
+Swap at the current price:
+
+```sh
+near-business swap <treasury> quote <sell-token> <receive-token> details <sell|receive> <amount>
+near-business swap <treasury> market <sell-token> <receive-token> details <sell|receive> <amount> <price-deviation-limit> '<description>' \
+  network-config mainnet sign-with-access-key-file <key-file> send
+```
+
+- `quote` only shows the price. `market` creates the request.
+- `<receive-token>`: a symbol, with the network when the token exists on several, e.g. `BTC` or `USDC@near`.
+- `<sell|receive>`: which amount is exact. `sell 10` sells exactly 10; `receive 10` receives exactly 10.
+- `<price-deviation-limit>`: in percent, e.g. `0.5`. If the price moves more than this before the approval, the swap is cancelled and nothing is spent.
+
+Swap at your own price, with a limit order:
+
+```sh
+near-business swap <treasury> limit <sell-token> <receive-token> details <sell|receive> <amount> <price> <expires-in-days> '<description>' \
+  network-config mainnet sign-with-access-key-file <key-file> send
+```
+
+- `<price>`: the price of one token in the stablecoin of the pair, whichever side it is on. Without a stablecoin, or with two, it is the price of the received token in the sold one. The CLI prints it as `1 NEAR = 2.5 USDC` next to the current price.
+- `<expires-in-days>`: 1 to 30, counted from now and not from the approval.
+
+Example, sell 10 NEAR when the price reaches 2.5 USDC, within 7 days:
+
+```sh
+near-business swap acme.sputnik-dao.near limit NEAR USDC@near details sell 10 2.5 7 'Take profit' \
   network-config mainnet sign-with-access-key-file ~/.near-credentials/implicit/<account-id>.json send
 ```
 

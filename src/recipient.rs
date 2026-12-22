@@ -140,7 +140,7 @@ const EVM_CHAINS: &[&str] = &[
 
 /// Lowercased, with spaces, underscores and hyphens removed, so catalog
 /// display names ("BNB Smart Chain", "XRP Ledger") match their keys.
-fn compact_chain_key(network: &str) -> String {
+pub(crate) fn compact_chain_key(network: &str) -> String {
     network
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')

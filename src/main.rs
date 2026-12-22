@@ -5,15 +5,21 @@ use interactive_clap::ToCliArgs;
 use strum::{EnumDiscriminants, EnumIter, EnumMessage};
 
 mod address_book;
+mod amounts;
 mod api;
 mod assets;
 mod auth;
+mod catalog;
 mod config;
+mod deposit;
 mod members;
 mod payments;
+mod proposal;
 mod recipient;
 mod relay;
 mod requests;
+mod roles;
+mod swap;
 mod treasury;
 mod types;
 
@@ -80,9 +86,19 @@ pub enum Command {
     ))]
     /// View and manage proposals/requests
     Requests(self::requests::Requests),
-    #[strum_discriminants(strum(message = "payments       -   Create payment proposals"))]
-    /// Create payment proposals
+    #[strum_discriminants(strum(
+        message = "payments       -   Create single and bulk payment proposals"
+    ))]
+    /// Create single and bulk payment proposals
     Payments(self::payments::Payments),
+    #[strum_discriminants(strum(
+        message = "swap           -   Quote and request swaps and limit orders"
+    ))]
+    /// Quote and request swaps and limit orders
+    Swap(self::swap::Swap),
+    #[strum_discriminants(strum(message = "deposit        -   Get a deposit address"))]
+    /// Get a deposit address
+    Deposit(self::deposit::Deposit),
     #[strum_discriminants(strum(message = "address-book   -   Manage address book"))]
     /// Manage address book
     AddressBook(self::address_book::AddressBook),

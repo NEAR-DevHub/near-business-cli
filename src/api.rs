@@ -13,6 +13,9 @@ impl ApiClient {
         Self {
             client: reqwest::blocking::Client::builder()
                 .cookie_store(true)
+                // Quoting hundreds of bulk payment recipients, or setting up
+                // the bulk payment account, outlasts reqwest's 30 s default.
+                .timeout(std::time::Duration::from_secs(300))
                 .build()
                 .expect("Failed to create HTTP client"),
             base_url: config.api_base.clone(),
@@ -351,6 +354,115 @@ impl ApiClient {
             return Err(eyre!("Get swap tokens failed ({}): {}", status, body));
         }
         resp.json().wrap_err("Failed to parse swap tokens")
+    }
+
+    /// Sends a JSON request to the backend and parses the JSON reply. `what`
+    /// names the step in error messages.
+    fn send_json<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> Result<T> {
+        let resp = request
+            .send()
+            .wrap_err_with(|| format!("{what}: request failed"))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .wrap_err_with(|| format!("{what}: no response"))?;
+        if !status.is_success() {
+            return Err(eyre!("{what} failed ({status}): {body}"));
+        }
+        tracing::info!(
+            target: "near_teach_me",
+            parent: &tracing::Span::none(),
+            "{what}, response:\n{body}",
+        );
+        serde_json::from_str(&body).wrap_err_with(|| format!("{what}: unexpected response"))
+    }
+
+    fn post_json<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<T> {
+        tracing::info!(
+            target: "near_teach_me",
+            parent: &tracing::Span::none(),
+            "I am making HTTP POST {} with body:\n{}",
+            self.url(path),
+            serde_json::to_string_pretty(body).unwrap_or_default()
+        );
+        self.send_json(what, self.post(path).json(body))
+    }
+
+    #[tracing::instrument(name = "Fetching deposit networks ...", skip_all)]
+    pub fn get_deposit_tokens(&self) -> Result<BridgeAssetsResponse> {
+        self.send_json("Get deposit tokens", self.get("/intents/deposit-tokens"))
+    }
+
+    #[tracing::instrument(name = "Getting deposit address ...", skip_all)]
+    pub fn get_deposit_address(&self, body: &serde_json::Value) -> Result<DepositAddress> {
+        self.post_json("Get deposit address", "/intents/deposit-address", body)
+    }
+
+    /// Places a limit order at 1Click. Returns the quote-shaped metadata
+    /// `generate_intent` signs to fund it, the same way a swap quote is.
+    #[tracing::instrument(name = "Creating limit order ...", skip_all)]
+    pub fn create_limit_order(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
+        let response: serde_json::Value =
+            self.post_json("Create limit order", "/intents/orders", body)?;
+        response
+            .get("quoteMetadata")
+            .cloned()
+            .ok_or_else(|| eyre!("No quoteMetadata in the limit order response"))
+    }
+
+    #[tracing::instrument(name = "Checking bulk payments ...", skip_all)]
+    pub fn get_bulk_activation(&self, dao_id: &str) -> Result<BulkActivationStatus> {
+        self.send_json(
+            "Get bulk payment status",
+            self.get("/confidential-intents/bulk-payment/activation")
+                .query(&[("daoId", dao_id)]),
+        )
+    }
+
+    /// Provisions the treasury's bulk payment account and returns the
+    /// proposal that authorizes it (`{ proposal: { description, kind } }`).
+    #[tracing::instrument(name = "Preparing bulk payment activation ...", skip_all)]
+    pub fn prepare_bulk_activation(&self, dao_id: &str) -> Result<serde_json::Value> {
+        let response: serde_json::Value = self.post_json(
+            "Prepare bulk payment activation",
+            "/confidential-intents/bulk-payment/activation/prepare",
+            &serde_json::json!({ "daoId": dao_id }),
+        )?;
+        response
+            .pointer("/proposal/proposal")
+            .cloned()
+            .ok_or_else(|| eyre!("No proposal in the bulk payment activation response"))
+    }
+
+    /// Fetches firm quotes for every recipient. Spends nothing: a batch
+    /// payment credit is only used by `confirm_bulk_payment`.
+    #[tracing::instrument(name = "Quoting bulk payment ...", skip_all)]
+    pub fn prepare_bulk_payment(&self, body: &serde_json::Value) -> Result<BulkPrepareResponse> {
+        self.post_json(
+            "Prepare bulk payment",
+            "/confidential-intents/bulk-payment/prepare",
+            body,
+        )
+    }
+
+    /// Stores the notes and uses one batch payment credit.
+    #[tracing::instrument(name = "Confirming bulk payment ...", skip_all)]
+    pub fn confirm_bulk_payment(&self, body: &serde_json::Value) -> Result<()> {
+        self.post_json::<serde_json::Value>(
+            "Confirm bulk payment",
+            "/confidential-intents/bulk-payment/confirm",
+            body,
+        )
+        .map(|_| ())
     }
 
     #[tracing::instrument(name = "Getting intents quote ...", skip_all)]

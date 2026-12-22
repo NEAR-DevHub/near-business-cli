@@ -193,7 +193,7 @@ impl RequestsViewContext {
         if !proposal.vote_counts.is_empty() {
             tracing::info!("{}", "Vote counts by role:".bold());
             for (role, counts) in &proposal.vote_counts {
-                tracing::info!("  {}: {}", role, counts);
+                tracing::info!("  {}: {}", crate::roles::role_display_name(role), counts);
             }
         }
 
@@ -484,6 +484,7 @@ fn build_vote_action_context(
             treasury_id,
             Some("vote".to_string()),
             Some(proposal_id),
+            None,
         )),
     }
 }

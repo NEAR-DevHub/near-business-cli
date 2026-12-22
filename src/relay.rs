@@ -8,6 +8,7 @@ pub fn build_relay_callback(
     treasury_id: String,
     proposal_type: Option<String>,
     proposal_id: Option<u64>,
+    before_relay: Option<crate::proposal::BeforeRelay>,
 ) -> near_cli_rs::transaction_signature_options::OnSendingDelegateActionCallback {
     std::sync::Arc::new(move |signed_delegate_action, _network_config| {
         let delegate_action_base64 =
@@ -15,6 +16,10 @@ pub fn build_relay_callback(
                 signed_delegate_action,
             )
             .to_string();
+
+        if let Some(before_relay) = &before_relay {
+            before_relay()?;
+        }
 
         tracing::info!("Relaying delegate action to Near Business...");
 
