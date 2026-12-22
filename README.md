@@ -146,11 +146,7 @@ nearcom:alice.near,10
 nearcom:bob.near,"1,000.50"
 ```
 
-Amounts are what each recipient receives; the treasury pays the network fees on top. If any row is invalid, the CLI lists every problem and creates nothing. A treasury must have bulk payments turned on. If the CLI says they are not, request it once and get the request approved:
-
-```sh
-near-business payments <treasury> enable-bulk network-config mainnet sign-with-access-key-file <key-file> send
-```
+Amounts are what each recipient receives; the treasury pays the network fees on top. If any row is invalid, the CLI lists every problem and creates nothing. A treasury needs a one-time setup before its first bulk payment. If it is missing, the CLI prints a link: ask the user to do it in the web app.
 
 Swap at the current price:
 

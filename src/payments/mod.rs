@@ -78,11 +78,6 @@ pub enum PaymentsCommand {
     ))]
     /// Pay many recipients with one proposal, from a CSV file
     Bulk(self::bulk::BulkPayment),
-    #[strum_discriminants(strum(
-        message = "enable-bulk  -   Request approval to turn on bulk payments (once per treasury)"
-    ))]
-    /// Request approval to turn on bulk payments (once per treasury)
-    EnableBulk(self::bulk::EnableBulk),
 }
 
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
@@ -665,7 +660,7 @@ impl From<PaymentCommentContext> for near_cli_rs::commands::ActionContext {
             treasury_id: item.treasury_id,
             signer_id: item.signer_id,
             deposit: item.deposit,
-            proposal_type: Some("payment"),
+            proposal_type: "payment",
             build: std::sync::Arc::new(move || Ok(body.clone())),
             before_relay: None,
         }

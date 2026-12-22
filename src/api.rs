@@ -13,8 +13,8 @@ impl ApiClient {
         Self {
             client: reqwest::blocking::Client::builder()
                 .cookie_store(true)
-                // Quoting hundreds of bulk payment recipients, or setting up
-                // the bulk payment account, outlasts reqwest's 30 s default.
+                // Quoting hundreds of bulk payment recipients outlasts
+                // reqwest's 30 s default.
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
                 .expect("Failed to create HTTP client"),
@@ -462,21 +462,6 @@ impl ApiClient {
             self.get("/confidential-intents/bulk-payment/activation")
                 .query(&[("daoId", dao_id)]),
         )
-    }
-
-    /// Provisions the treasury's bulk payment account and returns the
-    /// proposal that authorizes it (`{ proposal: { description, kind } }`).
-    #[tracing::instrument(name = "Preparing bulk payment activation ...", skip_all)]
-    pub fn prepare_bulk_activation(&self, dao_id: &str) -> Result<serde_json::Value> {
-        let response: serde_json::Value = self.post_json(
-            "Prepare bulk payment activation",
-            "/confidential-intents/bulk-payment/activation/prepare",
-            &serde_json::json!({ "daoId": dao_id }),
-        )?;
-        response
-            .pointer("/proposal/proposal")
-            .cloned()
-            .ok_or_else(|| eyre!("No proposal in the bulk payment activation response"))
     }
 
     /// Fetches firm quotes for every recipient. Spends nothing: a batch

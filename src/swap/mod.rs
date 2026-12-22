@@ -290,7 +290,7 @@ impl SwapPair {
             treasury_id: self.treasury_id,
             signer_id: self.signer_id,
             deposit: self.deposit,
-            proposal_type: Some("swap"),
+            proposal_type: "swap",
             build: Arc::new(move || {
                 let metadata = quote_metadata(&pair)?;
                 payments::build_confidential_proposal(

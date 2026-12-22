@@ -52,7 +52,6 @@ Payloads that mix conventions:
 - **Relay request**: the body is `camelCase` (`treasuryId`, `signedDelegateAction`), but the signed action inside it holds `snake_case` contract arguments (`proposal`, `receiver_id`).
 - **Relay reply**: the body is `camelCase` (`submissionId`, `proposalIds`), but its `error` is `snake_case` (`funds_state`).
 - **Login**: the body is `camelCase` (`accountId`), but `authorization` is a JSON string in `snake_case`.
-- **Bulk payment activation**: a `camelCase` reply (`payloadHash`) wraps a ready-made `proposal` in contract naming.
 
 To check a name, read the receiver's definition. The backend is in [NEAR-DevHub/near-business](https://github.com/NEAR-DevHub/near-business) under `nt-be/src`:
 

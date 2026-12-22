@@ -59,13 +59,17 @@ impl BulkTokenContext {
         let context = PaymentTokenContext::load(previous_context, &scope.token)?;
         context.require_intents_token()?;
 
+        let setup_url = format!(
+            "{}/{treasury_id}/send/bulk-payment",
+            crate::config::APP_BASE_URL
+        );
         match api.get_bulk_activation(&treasury_id)?.status.as_str() {
             "active" => Ok(Self(context)),
             "awaiting_approval" => Err(color_eyre::eyre::eyre!(
-                "Bulk payments are waiting for approval. Approve the pending request first: `near-business requests {treasury_id} pending`."
+                "Bulk payments are waiting for approval. Approve the pending request in the web app, then run this command again: {setup_url}"
             )),
             _ => Err(color_eyre::eyre::eyre!(
-                "Bulk payments are not turned on for {treasury_id}. Request it once with `near-business payments {treasury_id} enable-bulk`."
+                "Bulk payments need a one-time setup for {treasury_id}. Turn them on in the web app, then run this command again: {setup_url}"
             )),
         }
     }
@@ -319,7 +323,7 @@ impl BulkCommentContext {
             treasury_id,
             signer_id,
             deposit,
-            proposal_type: Some("payment"),
+            proposal_type: "payment",
             build: Arc::new(move || Ok(body.clone())),
             before_relay: Some(Arc::new(move || {
                 ApiClient::new(&confirm_config).confirm_bulk_payment(&confirm)
@@ -604,83 +608,6 @@ fn parse_amount(input: &str) -> Result<(String, Option<String>), String> {
         _ => number,
     };
     Ok((number, symbol))
-}
-
-// --- Enable bulk payments ---
-
-#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
-#[interactive_clap(input_context = TreasuryContext)]
-#[interactive_clap(output_context = EnableBulkContext)]
-pub struct EnableBulk {
-    #[interactive_clap(named_arg)]
-    /// Select network
-    network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
-}
-
-#[derive(Clone)]
-pub struct EnableBulkContext(ProposalRequest);
-
-impl From<EnableBulkContext> for near_cli_rs::commands::ActionContext {
-    fn from(item: EnableBulkContext) -> Self {
-        item.0.into()
-    }
-}
-
-impl EnableBulkContext {
-    pub fn from_previous_context(
-        previous_context: TreasuryContext,
-        _scope: &<EnableBulk as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
-    ) -> color_eyre::eyre::Result<Self> {
-        let TreasuryContext {
-            config,
-            global_context,
-            treasury_id,
-        } = previous_context;
-        let (_, account_id) = config.require_auth()?;
-        let signer_id = account_id
-            .parse()
-            .map_err(|e| color_eyre::eyre::eyre!("Invalid account ID: {}", e))?;
-        let api = ApiClient::new(&config);
-
-        match api.get_bulk_activation(&treasury_id)?.status.as_str() {
-            "active" => {
-                return Err(color_eyre::eyre::eyre!(
-                    "Bulk payments are already turned on for {treasury_id}."
-                ));
-            }
-            "awaiting_approval" => {
-                return Err(color_eyre::eyre::eyre!(
-                    "The request to turn on bulk payments is waiting for approval: `near-business requests {treasury_id} pending`."
-                ));
-            }
-            _ => {}
-        }
-        let deposit = super::proposal_bond(&api.get_treasury_policy(&treasury_id)?);
-
-        let build_config = config.clone();
-        let build_treasury = treasury_id.clone();
-        Ok(Self(ProposalRequest {
-            global_context,
-            config,
-            treasury_id,
-            signer_id,
-            deposit,
-            proposal_type: None,
-            build: Arc::new(move || {
-                let proposal =
-                    ApiClient::new(&build_config).prepare_bulk_activation(&build_treasury)?;
-                let description = proposal
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let kind = proposal.get("kind").cloned().ok_or_else(|| {
-                    color_eyre::eyre::eyre!("No proposal kind in the activation response")
-                })?;
-                Ok((description.to_string(), kind))
-            }),
-            before_relay: None,
-        }))
-    }
 }
 
 #[cfg(test)]

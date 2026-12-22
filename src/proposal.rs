@@ -25,7 +25,7 @@ pub struct ProposalRequest {
     /// Proposal bond in yoctoNEAR.
     pub deposit: u128,
     /// `proposalType` hint for the relay, as the web app sends it.
-    pub proposal_type: Option<&'static str>,
+    pub proposal_type: &'static str,
     pub build: BuildProposal,
     pub before_relay: Option<BeforeRelay>,
 }
@@ -78,7 +78,7 @@ impl From<ProposalRequest> for near_cli_rs::commands::ActionContext {
         let relay = crate::relay::build_relay_callback(
             item.config,
             item.treasury_id,
-            item.proposal_type.map(str::to_string),
+            Some(item.proposal_type.to_string()),
             None,
             item.before_relay,
         );
