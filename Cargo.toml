@@ -42,10 +42,10 @@ color-eyre = "0.6"
 shell-words = "1.0.0"
 prettytable = "0.10.0"
 
-near-crypto = "0.38"
+near-crypto = "0.39"
 rand = "0.8"
-near-primitives = "0.38"
-near-cli-rs = { version = "0.31", default-features = false }
+near-primitives = "0.39"
+near-cli-rs = { version = "0.32", default-features = false }
 
 dirs = "6"
 chrono = { version = "0.4", features = ["serde"] }

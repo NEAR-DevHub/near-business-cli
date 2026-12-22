@@ -170,7 +170,10 @@ impl RequestsViewContext {
         tracing::info!("Status:      {}", format_status(&proposal.status));
         tracing::info!("Proposer:    {}", proposal.proposer);
         tracing::info!("Description: {}", proposal.description);
-        tracing::info!("Submitted:   {}", proposal.submission_time);
+        tracing::info!(
+            "Submitted:   {}",
+            format_submission_time(&proposal.submission_time)
+        );
 
         tracing::info!("{}", "Kind:".bold());
         tracing::info!(
@@ -193,12 +196,44 @@ impl RequestsViewContext {
         if !proposal.vote_counts.is_empty() {
             tracing::info!("{}", "Vote counts by role:".bold());
             for (role, counts) in &proposal.vote_counts {
-                tracing::info!("  {}: {}", crate::roles::role_display_name(role), counts);
+                tracing::info!(
+                    "  {}: {}",
+                    crate::roles::role_display_name(role),
+                    format_vote_counts(counts)
+                );
             }
         }
 
         Ok(Self)
     }
+}
+
+/// Nanoseconds since the epoch, as the contract stores them, to a UTC time.
+fn format_submission_time(nanos: &str) -> String {
+    nanos
+        .parse::<i64>()
+        .map(|nanos| {
+            chrono::DateTime::from_timestamp_nanos(nanos)
+                .format("%Y-%m-%d %H:%M UTC")
+                .to_string()
+        })
+        .unwrap_or_else(|_| nanos.to_string())
+}
+
+/// The contract counts votes as `[approve, reject, remove]`.
+fn format_vote_counts(counts: &serde_json::Value) -> String {
+    let count = |index: usize| {
+        counts.get(index).map_or_else(
+            || "0".to_string(),
+            |count| count.to_string().trim_matches('"').to_string(),
+        )
+    };
+    format!(
+        "{} approve, {} reject, {} remove",
+        count(0),
+        count(1),
+        count(2)
+    )
 }
 
 // --- Pending ---
@@ -475,6 +510,7 @@ fn build_vote_action_context(
             Ok(())
         }),
         sign_as_delegate_action: true,
+        suppress_function_return_value: false,
         // proposalType "vote" is load-bearing: the backend only scans the vote
         // execution result for an MPC signature (and auto-submits the pending
         // confidential intent to 1Click) when the relay request is marked as a
@@ -616,7 +652,7 @@ fn status_cell(status: &ProposalStatus) -> prettytable::Cell {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_chars;
+    use super::*;
 
     #[test]
     fn truncate_chars_is_utf8_safe() {
@@ -629,5 +665,28 @@ mod tests {
         assert_eq!(truncated.chars().count(), 20);
         assert!(truncated.ends_with("..."));
         assert!(truncate_chars("💸💸💸💸💸", 4).ends_with("..."));
+    }
+
+    #[test]
+    fn reads_vote_counts_and_submission_time_from_the_backend() {
+        let proposal: crate::types::Proposal = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "proposer": "agent.near",
+            "description": "",
+            "kind": "Vote",
+            "status": "InProgress",
+            "vote_counts": { "Approver": [1, "2", 0] },
+            "votes": {},
+            "submission_time": "1766416537000000000",
+        }))
+        .unwrap();
+        assert_eq!(
+            format_vote_counts(&proposal.vote_counts["Approver"]),
+            "1 approve, 2 reject, 0 remove"
+        );
+        assert_eq!(
+            format_submission_time(&proposal.submission_time),
+            "2025-12-22 15:15 UTC"
+        );
     }
 }

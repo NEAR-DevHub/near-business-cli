@@ -93,6 +93,7 @@ impl From<ProposalRequest> for near_cli_rs::commands::ActionContext {
             ),
             on_after_sending_transaction_callback: Arc::new(|_outcome, _network_config| Ok(())),
             sign_as_delegate_action: true,
+            suppress_function_return_value: false,
             on_sending_delegate_action_callback: Some(relay),
         }
     }

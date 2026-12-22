@@ -124,7 +124,6 @@ pub struct LockupBalance {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Proposal {
     pub id: u64,
     pub proposer: String,
