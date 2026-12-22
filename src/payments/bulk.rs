@@ -10,10 +10,13 @@ use std::sync::Arc;
 use super::{NETWORK_NEAR_COM, NETWORK_NEAR_DIRECT, PaymentTokenContext};
 use crate::amounts::{Decimal, format_units, pow10};
 use crate::api::ApiClient;
+use crate::catalog;
 use crate::config::TreasuryContext;
 use crate::proposal::ProposalRequest;
 use crate::recipient::{Blockchain, Destination, validate_recipient};
-use crate::types::{BulkLegQuote, SimplifiedToken, TokenResidency};
+use crate::types::{
+    BridgeAsset, BridgeNetwork, BulkLegQuote, BulkPrepareResponse, SimplifiedToken, TokenResidency,
+};
 use colored::Colorize;
 use num_bigint::BigUint;
 
@@ -34,8 +37,8 @@ pub struct BulkPayment {
     /// Token to send to every recipient: a symbol (USDT), symbol@flavor (USDT@intents), or a contract id
     token: String,
     #[interactive_clap(named_arg)]
-    /// Specify payment details
-    details: BulkPaymentDetails,
+    /// CSV file with the recipients
+    from_csv: BulkFromCsv,
 }
 
 impl BulkPayment {
@@ -79,102 +82,122 @@ impl From<BulkTokenContext> for PaymentTokenContext {
 
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
 #[interactive_clap(input_context = PaymentTokenContext)]
-#[interactive_clap(output_context = BulkPaymentContext)]
-pub struct BulkPaymentDetails {
-    #[interactive_clap(skip_default_input_arg)]
-    /// CSV file with `recipient,amount` rows
-    csv_file: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Destination network for all recipients: "near", "near.com" (NEAR Intents), or a bridge asset id (e.g. nep141:eth.omft.near)
-    destination_network: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Description/memo for the payment
-    description: String,
+#[interactive_clap(output_context = BulkFromCsvContext)]
+pub struct BulkFromCsv {
+    /// CSV file with `recipient,amount` rows:
+    path: String,
     #[interactive_clap(named_arg)]
-    /// Select network
-    network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
+    /// Network all recipients are paid on
+    to_network: BulkToNetwork,
 }
 
-impl BulkPaymentDetails {
-    fn input_csv_file(_context: &PaymentTokenContext) -> color_eyre::eyre::Result<Option<String>> {
-        Ok(Some(
-            inquire::Text::new("CSV file with recipient,amount rows:").prompt()?,
-        ))
-    }
-
-    fn input_destination_network(
-        context: &PaymentTokenContext,
-    ) -> color_eyre::eyre::Result<Option<String>> {
-        super::prompt_destination_network(context)
-    }
-
-    fn input_description(
-        _context: &PaymentTokenContext,
-    ) -> color_eyre::eyre::Result<Option<String>> {
-        Ok(Some(
-            inquire::Text::new("Payment description:")
-                .with_default("Bulk payment")
-                .prompt()?,
-        ))
-    }
+#[derive(Debug, Clone)]
+pub struct BulkFromCsvContext {
+    context: PaymentTokenContext,
+    path: String,
+    csv: String,
 }
 
-#[derive(Clone)]
-pub struct BulkPaymentContext(ProposalRequest);
-
-impl From<BulkPaymentContext> for near_cli_rs::commands::ActionContext {
-    fn from(item: BulkPaymentContext) -> Self {
-        item.0.into()
-    }
-}
-
-impl BulkPaymentContext {
-    #[tracing::instrument(name = "Building bulk payment proposal ...", skip_all)]
+impl BulkFromCsvContext {
     pub fn from_previous_context(
-        previous_context: PaymentTokenContext,
-        scope: &<BulkPaymentDetails as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+        context: PaymentTokenContext,
+        scope: &<BulkFromCsv as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
-        let deposit = previous_context.proposal_bond();
-        let PaymentTokenContext {
-            global_context,
-            business_config: config,
-            treasury_id,
-            signer_id,
-            token,
-            ..
-        } = previous_context;
-        let api = ApiClient::new(&config);
+        let csv = std::fs::read_to_string(&scope.path)
+            .map_err(|e| color_eyre::eyre::eyre!("Could not read '{}': {}", scope.path, e))?;
+        Ok(Self {
+            context,
+            path: scope.path.clone(),
+            csv,
+        })
+    }
+}
 
-        let origin_asset = super::resolve_origin_asset(&token)?;
-        let requested = scope.destination_network.trim();
-        let to_near_com = requested == NETWORK_NEAR_COM;
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = BulkFromCsvContext)]
+#[interactive_clap(output_context = BulkToNetworkContext)]
+pub struct BulkToNetwork {
+    #[interactive_clap(skip_default_input_arg)]
+    /// Network name, e.g. near, base or solana, or "near.com" to pay near.com accounts
+    network: String,
+    #[interactive_clap(named_arg)]
+    /// Comment for approvers
+    comment: BulkComment,
+}
+
+impl BulkToNetwork {
+    fn input_network(context: &BulkFromCsvContext) -> color_eyre::eyre::Result<Option<String>> {
+        let token = &context.context.token;
+        let bridge = ApiClient::new(&context.context.business_config).get_swap_tokens()?;
+        let mut options = vec![NETWORK_NEAR_COM.to_string()];
+        options.extend(
+            payable_networks(&bridge.assets, &super::resolve_origin_asset(token)?)
+                .into_iter()
+                .map(catalog::network_slug),
+        );
+        Ok(Some(
+            inquire::Select::new("Pay the recipients on:", options).prompt()?,
+        ))
+    }
+}
+
+/// Networks the token can be delivered on.
+fn payable_networks<'a>(assets: &'a [BridgeAsset], origin_asset: &str) -> Vec<&'a BridgeNetwork> {
+    super::find_bridge_asset(assets, origin_asset)
+        .map(|asset| asset.networks.iter().filter(|n| !n.holding_only).collect())
+        .unwrap_or_default()
+}
+
+/// A quoted bulk payment, ready to be proposed.
+#[derive(Debug, Clone)]
+pub struct BulkToNetworkContext {
+    context: PaymentTokenContext,
+    prepared: BulkPrepareResponse,
+}
+
+impl BulkToNetworkContext {
+    #[tracing::instrument(name = "Preparing bulk payment ...", skip_all)]
+    pub fn from_previous_context(
+        previous_context: BulkFromCsvContext,
+        scope: &<BulkToNetwork as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        let BulkFromCsvContext { context, path, csv } = previous_context;
+        let treasury_id = &context.treasury_id;
+        let token = &context.token;
+        let api = ApiClient::new(&context.business_config);
+
+        let origin_asset = super::resolve_origin_asset(token)?;
+        let requested = scope.network.trim();
+        let to_near_com = requested.eq_ignore_ascii_case(NETWORK_NEAR_COM);
         // `None` for near.com.
         let network = if to_near_com {
             None
         } else {
-            let id = if requested == NETWORK_NEAR_DIRECT {
-                origin_asset.as_str()
-            } else {
-                requested
-            };
             let bridge = api.get_swap_tokens()?;
-            Some(
-                super::find_destination_network(&bridge.assets, &token, &origin_asset, id)?.clone(),
-            )
+            let networks = payable_networks(&bridge.assets, &origin_asset);
+            let network = networks
+                .iter()
+                .find(|n| catalog::network_matches(n, requested))
+                .ok_or_else(|| {
+                    color_eyre::eyre::eyre!(
+                        "{} can't be paid on '{requested}'. Available: {NETWORK_NEAR_COM}, {}",
+                        token.symbol,
+                        networks
+                            .iter()
+                            .map(|n| catalog::network_slug(n))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?;
+            Some((*network).clone())
         };
         let destination = match &network {
             None => Destination::NearCom,
             Some(network) => Destination::Chain(Blockchain::from_network(&network.name)),
         };
 
-        let csv = std::fs::read_to_string(&scope.csv_file)
-            .map_err(|e| color_eyre::eyre::eyre!("Could not read '{}': {}", scope.csv_file, e))?;
-        let payments = parse_payments(&csv, &token, destination).map_err(|errors| {
-            color_eyre::eyre::eyre!(
-                "Nothing was sent. Fix {}:\n{}",
-                scope.csv_file,
-                errors.join("\n")
-            )
+        let payments = parse_payments(&csv, token, destination).map_err(|errors| {
+            color_eyre::eyre::eyre!("Nothing was sent. Fix {}:\n{}", path, errors.join("\n"))
         })?;
 
         let mut fee_pad = match &network {
@@ -264,7 +287,46 @@ impl BulkPaymentContext {
             "  Treasury pays:       {} (fees included)",
             amount(&charged).cyan()
         );
-        super::warn_low_balance(&token, &charged);
+        super::warn_low_balance(token, &charged);
+
+        Ok(Self { context, prepared })
+    }
+}
+
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = BulkToNetworkContext)]
+#[interactive_clap(output_context = BulkCommentContext)]
+pub struct BulkComment {
+    /// Comment for approvers:
+    text: String,
+    #[interactive_clap(named_arg)]
+    /// Select network
+    network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
+}
+
+#[derive(Clone)]
+pub struct BulkCommentContext(ProposalRequest);
+
+impl From<BulkCommentContext> for near_cli_rs::commands::ActionContext {
+    fn from(item: BulkCommentContext) -> Self {
+        item.0.into()
+    }
+}
+
+impl BulkCommentContext {
+    pub fn from_previous_context(
+        previous_context: BulkToNetworkContext,
+        scope: &<BulkComment as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        let BulkToNetworkContext { context, prepared } = previous_context;
+        let deposit = context.proposal_bond();
+        let PaymentTokenContext {
+            global_context,
+            business_config: config,
+            treasury_id,
+            signer_id,
+            ..
+        } = context;
 
         let header_hash = prepared.header_payload_hash.clone();
         let description = super::encode_to_markdown(&[
@@ -291,7 +353,7 @@ impl BulkPaymentContext {
         let confirm = serde_json::json!({
             "daoId": treasury_id,
             "headerPayloadHash": header_hash,
-            "notes": Some(scope.description.trim()).filter(|notes| !notes.is_empty()),
+            "notes": Some(scope.text.trim()).filter(|notes| !notes.is_empty()),
         });
         let confirm_config = config.clone();
 

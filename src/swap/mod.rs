@@ -23,13 +23,15 @@ use strum::{EnumDiscriminants, EnumIter, EnumMessage};
 /// Price deviation limits of the web app, in percent.
 const MIN_SLIPPAGE: f64 = 0.01;
 const MAX_SLIPPAGE: f64 = 50.0;
-const DEFAULT_SLIPPAGE: &str = "0.5";
+const DEFAULT_SLIPPAGE: &str = "0.5%";
+const DEFAULT_SLIPPAGE_BPS: u32 = 50;
 
-/// Order lifetimes the web app offers, in days. The backend takes 1 to 30.
-const EXPIRY_CHOICES: [&str; 4] = ["3", "7", "14", "30"];
-const DEFAULT_EXPIRY_INDEX: usize = 1;
-const MAX_EXPIRY_DAYS: i64 = 30;
-const DAY_SECONDS: i64 = 24 * 60 * 60;
+/// Order lifetimes the web app offers. The backend takes 1 hour to 30 days.
+const EXPIRATION_CHOICES: [&str; 4] = ["3 days", "7 days", "14 days", "30 days"];
+const DEFAULT_EXPIRATION_INDEX: usize = 1;
+const HOUR_SECONDS: i64 = 60 * 60;
+const DAY_SECONDS: i64 = 24 * HOUR_SECONDS;
+const MAX_EXPIRATION_SECONDS: i64 = 30 * DAY_SECONDS;
 
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
 #[interactive_clap(input_context = NearBusinessContext)]
@@ -79,16 +81,20 @@ impl From<SwapTreasuryContext> for TreasuryContext {
 /// Select swap action
 pub enum SwapCommand {
     #[strum_discriminants(strum(
-        message = "quote    -   Show the current price, without creating a request"
+        message = "show-price         -   Show the current price, without creating a request"
     ))]
     /// Show the current price, without creating a request
-    Quote(SwapQuote),
-    #[strum_discriminants(strum(message = "market   -   Request a swap at the current price"))]
+    ShowPrice(self::show_price::Command),
+    #[strum_discriminants(strum(
+        message = "at-current-price   -   Request a swap at the current price"
+    ))]
     /// Request a swap at the current price
-    Market(SwapMarket),
-    #[strum_discriminants(strum(message = "limit    -   Request a limit order at your price"))]
-    /// Request a limit order at your price
-    Limit(SwapLimit),
+    AtCurrentPrice(self::at_current_price::Command),
+    #[strum_discriminants(strum(
+        message = "place-limit-order  -   Request a swap that waits for your price"
+    ))]
+    /// Request a swap that waits for your price
+    PlaceLimitOrder(self::limit_order::Command),
 }
 
 // --- The pair ---
@@ -111,8 +117,8 @@ fn is_sellable(token: &SimplifiedToken) -> bool {
     token.residency == TokenResidency::Intents
 }
 
-fn prompt_receive_token(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
-    let bridge = ApiClient::new(&context.config).get_swap_tokens()?;
+fn prompt_receive_token(config: &NearBusinessConfig) -> color_eyre::eyre::Result<Option<String>> {
+    let bridge = ApiClient::new(config).get_swap_tokens()?;
     let options: Vec<String> = catalog::receivable_tokens(&bridge.assets)
         .into_iter()
         .map(catalog::receive_selector)
@@ -121,48 +127,6 @@ fn prompt_receive_token(context: &TreasuryContext) -> color_eyre::eyre::Result<O
         inquire::Select::new("Select token to receive:", options).prompt()?,
     ))
 }
-
-/// Contexts of the three commands differ only in the scope they are built
-/// from.
-macro_rules! pair_context {
-    ($context:ident, $command:ident) => {
-        #[derive(Debug, Clone)]
-        pub struct $context(SwapPair);
-
-        impl $context {
-            pub fn from_previous_context(
-                previous_context: TreasuryContext,
-                scope: &<$command as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
-            ) -> color_eyre::eyre::Result<Self> {
-                SwapPair::load(previous_context, &scope.sell_token, &scope.receive_token).map(Self)
-            }
-        }
-
-        impl From<$context> for SwapPair {
-            fn from(item: $context) -> Self {
-                item.0
-            }
-        }
-
-        impl $command {
-            fn input_sell_token(
-                context: &TreasuryContext,
-            ) -> color_eyre::eyre::Result<Option<String>> {
-                payments::prompt_treasury_token(context, "Select token to sell:", is_sellable)
-            }
-
-            fn input_receive_token(
-                context: &TreasuryContext,
-            ) -> color_eyre::eyre::Result<Option<String>> {
-                prompt_receive_token(context)
-            }
-        }
-    };
-}
-
-pair_context!(SwapQuoteContext, SwapQuote);
-pair_context!(SwapMarketContext, SwapMarket);
-pair_context!(SwapLimitContext, SwapLimit);
 
 /// A 1Click quote, reduced to what the CLI shows.
 struct QuoteAmounts {
@@ -175,17 +139,8 @@ struct QuoteAmounts {
 }
 
 impl SwapPair {
-    fn load(
-        previous_context: TreasuryContext,
-        sell: &str,
-        receive: &str,
-    ) -> color_eyre::eyre::Result<Self> {
-        let context = PaymentTokenContext::load(previous_context, sell)?;
-        context.require_intents_token()?;
+    fn new(context: PaymentTokenContext, receive: BridgeNetwork) -> color_eyre::eyre::Result<Self> {
         let sell_asset = payments::resolve_origin_asset(&context.token)?;
-
-        let bridge = ApiClient::new(&context.business_config).get_swap_tokens()?;
-        let receive = catalog::resolve_receive_token(&bridge.assets, receive)?.clone();
         if receive.id.eq_ignore_ascii_case(&sell_asset) {
             return Err(color_eyre::eyre::eyre!(
                 "Pick two different tokens: both sides are {}.",
@@ -240,17 +195,6 @@ impl SwapPair {
         )
     }
 
-    /// Smallest units of the amount as typed for `side`.
-    fn amount_units(&self, side: AmountSide, amount: &str) -> color_eyre::eyre::Result<BigUint> {
-        let (symbol, decimals) = match side {
-            AmountSide::Sell => (self.sell.symbol.as_str(), self.sell.decimals),
-            AmountSide::Receive => (self.receive.display_symbol(), self.receive.decimals),
-        };
-        payments::normalize_amount(amount, symbol, decimals)?
-            .parse()
-            .map_err(|_| color_eyre::eyre::eyre!("Invalid amount '{amount}'"))
-    }
-
     fn quote(
         &self,
         side: AmountSide,
@@ -302,20 +246,6 @@ impl SwapPair {
             scale: self.sell.decimals.into(),
         };
         price_of(self.side(), pay.to_f64(), amounts.get.to_f64())
-    }
-
-    /// What about $100 of the sold token swaps at right now.
-    fn sample_price(&self) -> Option<f64> {
-        let usd: f64 = self.sell.price.parse().ok()?;
-        if usd <= 0.0 {
-            return None;
-        }
-        let tokens = 100.0 / usd;
-        let digits = (-tokens.log10().floor()).max(0.0) as usize;
-        let sample = format!("{tokens:.digits$}");
-        let amount = Decimal::parse(&sample)?.to_units(self.sell.decimals);
-        let quote = self.quote(AmountSide::Sell, &amount, 50, true).ok()?;
-        self.quoted_price(&self.quote_amounts(&quote).ok()?)
     }
 
     fn print_quote(&self, amounts: &QuoteAmounts, side: AmountSide) {
@@ -407,29 +337,355 @@ fn swap_quote_request(
     })
 }
 
-// --- Shared inputs ---
+// --- Amounts and tokens ---
 
-fn parse_amount_side(input: &str) -> color_eyre::eyre::Result<AmountSide> {
-    match input.trim().to_lowercase().as_str() {
-        "sell" => Ok(AmountSide::Sell),
-        "receive" => Ok(AmountSide::Receive),
-        other => Err(color_eyre::eyre::eyre!(
-            "Unknown amount type '{other}': use 'sell' (amount to sell) or 'receive' (amount to receive)"
-        )),
+/// A swap with its exact amount, before the price is decided.
+#[derive(Debug, Clone)]
+pub struct SwapOrder {
+    pair: SwapPair,
+    /// Which amount is exact.
+    amount_side: AmountSide,
+    /// The exact amount, in smallest units.
+    amount: BigUint,
+}
+
+impl SwapOrder {
+    fn dry_quote(&self, slippage_bps: u32) -> color_eyre::eyre::Result<QuoteAmounts> {
+        let quote = self
+            .pair
+            .quote(self.amount_side, &self.amount, slippage_bps, true)?;
+        self.pair.quote_amounts(&quote)
+    }
+
+    /// Price the order would swap at right now, if it can be quoted.
+    fn market_price(&self) -> Option<f64> {
+        self.pair
+            .quoted_price(&self.dry_quote(DEFAULT_SLIPPAGE_BPS).ok()?)
     }
 }
 
-fn prompt_amount_side(context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-    let options = vec![
-        format!("sell — an exact amount of {}", context.sell.symbol),
-        format!(
-            "receive — an exact amount of {}",
-            context.receive.display_symbol()
-        ),
-    ];
-    let selection = inquire::Select::new("Which amount do you want to set?", options).prompt()?;
-    Ok(selection.split(' ').next().map(str::to_string))
+/// `10 NEAR` after `sell`: the treasury's token and the amount to spend.
+#[derive(Debug, Clone)]
+pub struct SellAmount {
+    context: PaymentTokenContext,
+    amount: BigUint,
 }
+
+/// `25 USDC@near` after `receive`: the token and the amount to get.
+#[derive(Debug, Clone)]
+pub struct ReceiveAmount {
+    context: TreasuryContext,
+    receive: BridgeNetwork,
+    amount: BigUint,
+}
+
+fn load_sell_token(
+    context: TreasuryContext,
+    token: &str,
+) -> color_eyre::eyre::Result<PaymentTokenContext> {
+    let context = PaymentTokenContext::load(context, token)?;
+    context.require_intents_token()?;
+    Ok(context)
+}
+
+fn load_receive_token(
+    config: &NearBusinessConfig,
+    token: &str,
+) -> color_eyre::eyre::Result<BridgeNetwork> {
+    let bridge = ApiClient::new(config).get_swap_tokens()?;
+    catalog::resolve_receive_token(&bridge.assets, token).cloned()
+}
+
+fn to_units(amount: &str, symbol: &str, decimals: u8) -> color_eyre::eyre::Result<BigUint> {
+    payments::normalize_amount(amount, symbol, decimals)?
+        .parse()
+        .map_err(|_| color_eyre::eyre::eyre!("Invalid amount '{amount}'"))
+}
+
+/// Splits `10 NEAR` into the number and the token. The token is required: a
+/// bare number doesn't say what it counts.
+fn split_amount(input: &str) -> color_eyre::eyre::Result<(&str, &str)> {
+    input
+        .trim()
+        .split_once(char::is_whitespace)
+        .map(|(amount, token)| (amount, token.trim()))
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "'{input}' needs an amount and its token, for example '10 NEAR'"
+            )
+        })
+}
+
+impl SellAmount {
+    fn load(context: TreasuryContext, amount: &str) -> color_eyre::eyre::Result<Self> {
+        let (amount, token) = split_amount(amount)?;
+        let context = load_sell_token(context, token)?;
+        let amount = to_units(amount, &context.token.symbol, context.token.decimals)?;
+        Ok(Self { context, amount })
+    }
+
+    fn receiving(self, token: &str) -> color_eyre::eyre::Result<SwapOrder> {
+        let receive = load_receive_token(&self.context.business_config, token)?;
+        Ok(SwapOrder {
+            pair: SwapPair::new(self.context, receive)?,
+            amount_side: AmountSide::Sell,
+            amount: self.amount,
+        })
+    }
+
+    fn prompt(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
+        let token = payments::prompt_treasury_token(context, "Select token to sell:", is_sellable)?;
+        prompt_amount_of(token)
+    }
+}
+
+impl ReceiveAmount {
+    fn load(context: TreasuryContext, amount: &str) -> color_eyre::eyre::Result<Self> {
+        let (amount, token) = split_amount(amount)?;
+        let receive = load_receive_token(&context.config, token)?;
+        let amount = to_units(amount, receive.display_symbol(), receive.decimals)?;
+        Ok(Self {
+            context,
+            receive,
+            amount,
+        })
+    }
+
+    fn selling(self, token: &str) -> color_eyre::eyre::Result<SwapOrder> {
+        Ok(SwapOrder {
+            pair: SwapPair::new(load_sell_token(self.context, token)?, self.receive)?,
+            amount_side: AmountSide::Receive,
+            amount: self.amount,
+        })
+    }
+
+    fn prompt(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
+        prompt_amount_of(prompt_receive_token(&context.config)?)
+    }
+}
+
+/// Asks how much of the picked token; returns `<amount> <token>`.
+fn prompt_amount_of(token: Option<String>) -> color_eyre::eyre::Result<Option<String>> {
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let amount = prompt_positive_number(&format!("Amount of {token}:"), None)?;
+    Ok(amount.map(|amount| format!("{amount} {token}")))
+}
+
+/// The start of every swap command, in a module of its own. It names both
+/// tokens and says which amount is exact:
+///
+/// - `sell '10 NEAR' to-receive USDC@near ...`
+/// - `receive '25 USDC@near' by-selling NEAR ...`
+///
+/// `$ready` runs once the order is known; `$next: $Next` is the named argument
+/// that follows, if any.
+macro_rules! swap_command {
+    ($module:ident, $ready:path $(, #[doc = $next_doc:literal] $next:ident: $Next:ident)?) => {
+        pub mod $module {
+            use super::*;
+
+            #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+            #[interactive_clap(context = TreasuryContext)]
+            pub struct Command {
+                #[interactive_clap(subcommand)]
+                exact_amount: ExactAmount,
+            }
+
+            #[derive(Debug, EnumDiscriminants, Clone, interactive_clap::InteractiveClap)]
+            #[interactive_clap(context = TreasuryContext)]
+            #[strum_discriminants(derive(EnumMessage, EnumIter))]
+            /// Which amount do you want to set?
+            pub enum ExactAmount {
+                #[strum_discriminants(strum(
+                    message = "sell     -   An exact amount to sell"
+                ))]
+                /// Sell an exact amount
+                Sell(Sell),
+                #[strum_discriminants(strum(
+                    message = "receive  -   An exact amount to receive"
+                ))]
+                /// Receive an exact amount
+                Receive(Receive),
+            }
+
+            #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+            #[interactive_clap(input_context = TreasuryContext)]
+            #[interactive_clap(output_context = SellContext)]
+            pub struct Sell {
+                #[interactive_clap(skip_default_input_arg)]
+                /// Amount to sell with its token, e.g. '10 NEAR'
+                amount: String,
+                #[interactive_clap(named_arg)]
+                /// Token to receive
+                to_receive: ToReceive,
+            }
+
+            impl Sell {
+                fn input_amount(
+                    context: &TreasuryContext,
+                ) -> color_eyre::eyre::Result<Option<String>> {
+                    SellAmount::prompt(context)
+                }
+            }
+
+            #[derive(Debug, Clone)]
+            pub struct SellContext(SellAmount);
+
+            impl SellContext {
+                pub fn from_previous_context(
+                    previous_context: TreasuryContext,
+                    scope: &<Sell as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+                ) -> color_eyre::eyre::Result<Self> {
+                    SellAmount::load(previous_context, &scope.amount).map(Self)
+                }
+            }
+
+            impl From<SellContext> for SellAmount {
+                fn from(item: SellContext) -> Self {
+                    item.0
+                }
+            }
+
+            #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+            #[interactive_clap(input_context = SellAmount)]
+            #[interactive_clap(output_context = ToReceiveContext)]
+            pub struct ToReceive {
+                #[interactive_clap(skip_default_input_arg)]
+                /// Token to receive: a symbol (BTC), symbol@network (USDC@near), or an asset id
+                token: String,
+                $(
+                    #[interactive_clap(named_arg)]
+                    #[doc = $next_doc]
+                    $next: $Next,
+                )?
+            }
+
+            impl ToReceive {
+                fn input_token(context: &SellAmount) -> color_eyre::eyre::Result<Option<String>> {
+                    prompt_receive_token(&context.context.business_config)
+                }
+            }
+
+            #[derive(Debug, Clone)]
+            pub struct ToReceiveContext(SwapOrder);
+
+            impl ToReceiveContext {
+                pub fn from_previous_context(
+                    previous_context: SellAmount,
+                    scope: &<ToReceive as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+                ) -> color_eyre::eyre::Result<Self> {
+                    $ready(previous_context.receiving(&scope.token)?).map(Self)
+                }
+            }
+
+            impl From<ToReceiveContext> for SwapOrder {
+                fn from(item: ToReceiveContext) -> Self {
+                    item.0
+                }
+            }
+
+            #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+            #[interactive_clap(input_context = TreasuryContext)]
+            #[interactive_clap(output_context = ReceiveContext)]
+            pub struct Receive {
+                #[interactive_clap(skip_default_input_arg)]
+                /// Amount to receive with its token, e.g. '0.1 BTC' or '25 USDC@near'
+                amount: String,
+                #[interactive_clap(named_arg)]
+                /// Token to sell
+                by_selling: BySelling,
+            }
+
+            impl Receive {
+                fn input_amount(
+                    context: &TreasuryContext,
+                ) -> color_eyre::eyre::Result<Option<String>> {
+                    ReceiveAmount::prompt(context)
+                }
+            }
+
+            #[derive(Debug, Clone)]
+            pub struct ReceiveContext(ReceiveAmount);
+
+            impl ReceiveContext {
+                pub fn from_previous_context(
+                    previous_context: TreasuryContext,
+                    scope: &<Receive as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+                ) -> color_eyre::eyre::Result<Self> {
+                    ReceiveAmount::load(previous_context, &scope.amount).map(Self)
+                }
+            }
+
+            impl From<ReceiveContext> for ReceiveAmount {
+                fn from(item: ReceiveContext) -> Self {
+                    item.0
+                }
+            }
+
+            #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+            #[interactive_clap(input_context = ReceiveAmount)]
+            #[interactive_clap(output_context = BySellingContext)]
+            pub struct BySelling {
+                #[interactive_clap(skip_default_input_arg)]
+                /// Token to sell: a symbol (NEAR) or a contract id
+                token: String,
+                $(
+                    #[interactive_clap(named_arg)]
+                    #[doc = $next_doc]
+                    $next: $Next,
+                )?
+            }
+
+            impl BySelling {
+                fn input_token(
+                    context: &ReceiveAmount,
+                ) -> color_eyre::eyre::Result<Option<String>> {
+                    payments::prompt_treasury_token(
+                        &context.context,
+                        "Select token to sell:",
+                        is_sellable,
+                    )
+                }
+            }
+
+            #[derive(Debug, Clone)]
+            pub struct BySellingContext(SwapOrder);
+
+            impl BySellingContext {
+                pub fn from_previous_context(
+                    previous_context: ReceiveAmount,
+                    scope: &<BySelling as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+                ) -> color_eyre::eyre::Result<Self> {
+                    $ready(previous_context.selling(&scope.token)?).map(Self)
+                }
+            }
+
+            impl From<BySellingContext> for SwapOrder {
+                fn from(item: BySellingContext) -> Self {
+                    item.0
+                }
+            }
+        }
+    };
+}
+
+swap_command!(show_price, print_current_price);
+swap_command!(
+    at_current_price,
+    Ok,
+    #[doc = "Cancel the swap if the price moves more than this before the approval"]
+    with_max_price_deviation: MaxPriceDeviation
+);
+swap_command!(
+    limit_order,
+    Ok,
+    #[doc = "Price the order waits for"]
+    at_price: AtPrice
+);
+
+// --- Shared inputs ---
 
 fn prompt_positive_number(
     message: &str,
@@ -447,321 +703,285 @@ fn prompt_positive_number(
     Ok(Some(prompt.prompt()?.trim().to_string()))
 }
 
-fn prompt_description(default: &str) -> color_eyre::eyre::Result<Option<String>> {
-    Ok(Some(
-        inquire::Text::new("Comment for approvers:")
-            .with_default(default)
-            .prompt()?,
-    ))
-}
-
-/// Percent to basis points, within the web app's limits.
-fn parse_slippage(input: &str) -> color_eyre::eyre::Result<u32> {
-    let percent = input.trim().trim_end_matches('%').trim();
-    percent
-        .parse::<f64>()
-        .ok()
-        .filter(|p| (MIN_SLIPPAGE..=MAX_SLIPPAGE).contains(p))
-        .map(|p| (p * 100.0).round() as u32)
-        .ok_or_else(|| {
-            color_eyre::eyre::eyre!(
-                "Invalid price deviation limit '{input}': expected a percentage from {MIN_SLIPPAGE} to {MAX_SLIPPAGE}"
-            )
-        })
-}
-
-fn parse_expiry_days(input: &str) -> color_eyre::eyre::Result<i64> {
+/// `0.5%` to basis points, within the web app's limits.
+fn parse_price_deviation(input: &str) -> color_eyre::eyre::Result<u32> {
     input
         .trim()
-        .parse()
-        .ok()
-        .filter(|days| (1..=MAX_EXPIRY_DAYS).contains(days))
+        .strip_suffix('%')
+        .and_then(|percent| percent.trim().parse::<f64>().ok())
+        .filter(|percent| (MIN_SLIPPAGE..=MAX_SLIPPAGE).contains(percent))
+        .map(|percent| (percent * 100.0).round() as u32)
         .ok_or_else(|| {
             color_eyre::eyre::eyre!(
-                "Invalid expiry '{input}': expected a number of days from 1 to {MAX_EXPIRY_DAYS}"
+                "Invalid price deviation '{input}': expected a percentage from {MIN_SLIPPAGE}% to {MAX_SLIPPAGE}%, for example '{DEFAULT_SLIPPAGE}'"
             )
         })
 }
 
-// --- Quote ---
-
-#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
-#[interactive_clap(input_context = TreasuryContext)]
-#[interactive_clap(output_context = SwapQuoteContext)]
-pub struct SwapQuote {
-    #[interactive_clap(skip_default_input_arg)]
-    /// Token to sell: a symbol (NEAR) or a contract id
-    sell_token: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Token to receive: a symbol (BTC), symbol@network (USDC@near), or an asset id
-    receive_token: String,
-    #[interactive_clap(named_arg)]
-    /// Specify the amount
-    details: SwapQuoteDetails,
+/// `7 days` or `12 hours` to seconds. The unit is required.
+fn parse_expiration(input: &str) -> color_eyre::eyre::Result<i64> {
+    let parse = || {
+        let (count, unit) = input.trim().split_once(char::is_whitespace)?;
+        let unit_seconds = match unit.trim().to_lowercase().as_str() {
+            "hour" | "hours" => HOUR_SECONDS,
+            "day" | "days" => DAY_SECONDS,
+            "week" | "weeks" => 7 * DAY_SECONDS,
+            _ => return None,
+        };
+        count.parse::<i64>().ok()?.checked_mul(unit_seconds)
+    };
+    parse()
+        .filter(|seconds| (HOUR_SECONDS..=MAX_EXPIRATION_SECONDS).contains(seconds))
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "Invalid expiration '{input}': expected from '1 hour' to '30 days', with the unit"
+            )
+        })
 }
 
-#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
-#[interactive_clap(input_context = SwapPair)]
-#[interactive_clap(output_context = SwapQuoteDetailsContext)]
-pub struct SwapQuoteDetails {
-    #[interactive_clap(skip_default_input_arg)]
-    /// Which amount is exact: "sell" or "receive"
-    amount_side: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Amount in whole tokens (e.g. 0.5, 100)
-    amount: String,
-}
-
-impl SwapQuoteDetails {
-    fn input_amount_side(context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_amount_side(context)
+/// `2.5` or `2.5 USDC`. The price has one possible token, so naming it is
+/// optional, but naming another one is an error.
+fn parse_price(input: &str, pair: &SwapPair) -> color_eyre::eyre::Result<Decimal> {
+    let (number, token) = match split_amount(input) {
+        Ok((number, token)) => (number, Some(token)),
+        Err(_) => (input.trim(), None),
+    };
+    let (base, quote) = pair.price_symbols();
+    if let Some(token) = token {
+        let symbol = token.split('@').next().unwrap_or(token);
+        if !symbol.eq_ignore_ascii_case(quote) {
+            return Err(color_eyre::eyre::eyre!(
+                "The price is in {quote} per {base}, not in {token}"
+            ));
+        }
     }
+    payments::validate_amount(number).map_err(|e| color_eyre::eyre::eyre!("Price: {e}"))?;
+    Decimal::parse(number).ok_or_else(|| color_eyre::eyre::eyre!("Invalid price '{input}'"))
+}
 
-    fn input_amount(_context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_positive_number("Amount:", None)
+// --- Show price ---
+
+fn print_current_price(order: SwapOrder) -> color_eyre::eyre::Result<SwapOrder> {
+    let amounts = order.dry_quote(DEFAULT_SLIPPAGE_BPS)?;
+    tracing::info!("{}", "Swap at the current price".bold());
+    order.pair.print_quote(&amounts, order.amount_side);
+    Ok(order)
+}
+
+// --- Swap at the current price ---
+
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = SwapOrder)]
+#[interactive_clap(output_context = MaxPriceDeviationContext)]
+pub struct MaxPriceDeviation {
+    #[interactive_clap(skip_default_input_arg)]
+    /// Percentage, e.g. '0.5%'
+    percentage: String,
+    #[interactive_clap(named_arg)]
+    /// Comment for approvers
+    comment: CurrentPriceComment,
+}
+
+impl MaxPriceDeviation {
+    fn input_percentage(_context: &SwapOrder) -> color_eyre::eyre::Result<Option<String>> {
+        let percentage = inquire::Text::new("Cancel the swap if the price moves more than:")
+            .with_default(DEFAULT_SLIPPAGE)
+            .with_validator(|input: &str| {
+                Ok(match parse_price_deviation(input) {
+                    Ok(_) => inquire::validator::Validation::Valid,
+                    Err(e) => inquire::validator::Validation::Invalid(e.to_string().into()),
+                })
+            })
+            .prompt()?;
+        Ok(Some(percentage))
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct SwapQuoteDetailsContext;
+pub struct MaxPriceDeviationContext {
+    order: SwapOrder,
+    slippage_bps: u32,
+}
 
-impl SwapQuoteDetailsContext {
+impl MaxPriceDeviationContext {
     pub fn from_previous_context(
-        pair: SwapPair,
-        scope: &<SwapQuoteDetails as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+        order: SwapOrder,
+        scope: &<MaxPriceDeviation as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
-        let side = parse_amount_side(&scope.amount_side)?;
-        let amount = pair.amount_units(side, &scope.amount)?;
-        let quote = pair.quote(side, &amount, parse_slippage(DEFAULT_SLIPPAGE)?, true)?;
+        let slippage_bps = parse_price_deviation(&scope.percentage)?;
+        let amounts = order.dry_quote(slippage_bps)?;
         tracing::info!("{}", "Swap at the current price".bold());
-        pair.print_quote(&pair.quote_amounts(&quote)?, side);
-        Ok(Self)
+        order.pair.print_quote(&amounts, order.amount_side);
+        payments::warn_low_balance(&order.pair.sell, &amounts.pay.digits);
+        Ok(Self {
+            order,
+            slippage_bps,
+        })
     }
 }
 
-// --- Market ---
-
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
-#[interactive_clap(input_context = TreasuryContext)]
-#[interactive_clap(output_context = SwapMarketContext)]
-pub struct SwapMarket {
-    #[interactive_clap(skip_default_input_arg)]
-    /// Token to sell: a symbol (NEAR) or a contract id
-    sell_token: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Token to receive: a symbol (BTC), symbol@network (USDC@near), or an asset id
-    receive_token: String,
-    #[interactive_clap(named_arg)]
-    /// Specify swap details
-    details: SwapMarketDetails,
-}
-
-#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
-#[interactive_clap(input_context = SwapPair)]
-#[interactive_clap(output_context = SwapMarketDetailsContext)]
-pub struct SwapMarketDetails {
-    #[interactive_clap(skip_default_input_arg)]
-    /// Which amount is exact: "sell" or "receive"
-    amount_side: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Amount in whole tokens (e.g. 0.5, 100)
-    amount: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Price deviation limit in percent (e.g. 0.5): if the price moves more before the approval, the swap is cancelled
-    price_deviation_limit: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Comment for approvers
-    description: String,
+#[interactive_clap(input_context = MaxPriceDeviationContext)]
+#[interactive_clap(output_context = CurrentPriceCommentContext)]
+pub struct CurrentPriceComment {
+    /// Comment for approvers:
+    text: String,
     #[interactive_clap(named_arg)]
     /// Select network
     network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
 }
 
-impl SwapMarketDetails {
-    fn input_amount_side(context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_amount_side(context)
-    }
-
-    fn input_amount(_context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_positive_number("Amount:", None)
-    }
-
-    fn input_price_deviation_limit(
-        _context: &SwapPair,
-    ) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_positive_number("Price deviation limit, in %:", Some(DEFAULT_SLIPPAGE))
-    }
-
-    fn input_description(_context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_description("Swap")
-    }
-}
-
 #[derive(Clone)]
-pub struct SwapMarketDetailsContext(ProposalRequest);
+pub struct CurrentPriceCommentContext(ProposalRequest);
 
-impl From<SwapMarketDetailsContext> for near_cli_rs::commands::ActionContext {
-    fn from(item: SwapMarketDetailsContext) -> Self {
+impl From<CurrentPriceCommentContext> for near_cli_rs::commands::ActionContext {
+    fn from(item: CurrentPriceCommentContext) -> Self {
         item.0.into()
     }
 }
 
-impl SwapMarketDetailsContext {
+impl CurrentPriceCommentContext {
     pub fn from_previous_context(
-        pair: SwapPair,
-        scope: &<SwapMarketDetails as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+        previous_context: MaxPriceDeviationContext,
+        scope: &<CurrentPriceComment as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
-        let side = parse_amount_side(&scope.amount_side)?;
-        let amount = pair.amount_units(side, &scope.amount)?;
-        let slippage = parse_slippage(&scope.price_deviation_limit)?;
-
-        let quote = pair.quote(side, &amount, slippage, true)?;
-        let amounts = pair.quote_amounts(&quote)?;
-        tracing::info!("{}", "Swap at the current price".bold());
-        pair.print_quote(&amounts, side);
-        payments::warn_low_balance(&pair.sell, &amounts.pay.digits);
-
-        Ok(Self(
-            pair.proposal(scope.description.clone(), move |pair| {
-                pair.quote(side, &amount, slippage, false)
-            }),
-        ))
+        let MaxPriceDeviationContext {
+            order,
+            slippage_bps,
+        } = previous_context;
+        Ok(Self(order.pair.proposal(scope.text.clone(), move |pair| {
+            pair.quote(order.amount_side, &order.amount, slippage_bps, false)
+        })))
     }
 }
 
 // --- Limit order ---
 
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
-#[interactive_clap(input_context = TreasuryContext)]
-#[interactive_clap(output_context = SwapLimitContext)]
-pub struct SwapLimit {
+#[interactive_clap(input_context = SwapOrder)]
+#[interactive_clap(output_context = AtPriceContext)]
+pub struct AtPrice {
     #[interactive_clap(skip_default_input_arg)]
-    /// Token to sell: a symbol (NEAR) or a contract id
-    sell_token: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Token to receive: a symbol (BTC), symbol@network (USDC@near), or an asset id
-    receive_token: String,
-    #[interactive_clap(named_arg)]
-    /// Specify order details
-    details: SwapLimitDetails,
-}
-
-#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
-#[interactive_clap(input_context = SwapPair)]
-#[interactive_clap(output_context = SwapLimitDetailsContext)]
-pub struct SwapLimitDetails {
-    #[interactive_clap(skip_default_input_arg)]
-    /// Which amount is exact: "sell" or "receive"
-    amount_side: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Amount in whole tokens (e.g. 0.5, 100)
-    amount: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Price of one token: in the stablecoin when the pair has one, otherwise the price of the received token in the sold one
+    /// Price of one token, e.g. 2.5 or '2.5 USDC': in the stablecoin when the pair has one, otherwise what one received token costs in the sold one
     price: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Days until the order expires, counted from now (1 to 30)
-    expires_in_days: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Comment for approvers
-    description: String,
     #[interactive_clap(named_arg)]
-    /// Select network
-    network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
+    /// Time until the order expires, counted from now
+    with_order_expiration: OrderExpiration,
 }
 
-impl SwapLimitDetails {
-    fn input_amount_side(context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_amount_side(context)
-    }
-
-    fn input_amount(_context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_positive_number("Amount:", None)
-    }
-
-    fn input_price(context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        let (base, quote) = context.price_symbols();
-        let message = match context.side() {
+impl AtPrice {
+    fn input_price(context: &SwapOrder) -> color_eyre::eyre::Result<Option<String>> {
+        let pair = &context.pair;
+        let (base, quote) = pair.price_symbols();
+        let message = match pair.side() {
             OrderSide::Sell => format!("Sell {base} at or above, in {quote}:"),
             OrderSide::Buy => format!("Buy {base} at or below, in {quote}:"),
         };
-        let current = context.sample_price().map(format_price);
+        let current = context.market_price().map(format_price);
         if let Some(current) = &current {
-            tracing::info!("Current price: {}", context.price_text(current));
+            tracing::info!("Current price: {}", pair.price_text(current));
         }
-        prompt_positive_number(&message, current.as_deref())
-    }
-
-    fn input_expires_in_days(_context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        let days = inquire::Select::new("Order expires in, days:", EXPIRY_CHOICES.to_vec())
-            .with_starting_cursor(DEFAULT_EXPIRY_INDEX)
-            .prompt()?;
-        Ok(Some(days.to_string()))
-    }
-
-    fn input_description(_context: &SwapPair) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_description("Limit order")
+        let price = prompt_positive_number(&message, current.as_deref())?;
+        Ok(price.map(|price| format!("{price} {quote}")))
     }
 }
 
-#[derive(Clone)]
-pub struct SwapLimitDetailsContext(ProposalRequest);
-
-impl From<SwapLimitDetailsContext> for near_cli_rs::commands::ActionContext {
-    fn from(item: SwapLimitDetailsContext) -> Self {
-        item.0.into()
-    }
+/// An order with its price and the amounts that follow from it.
+#[derive(Debug, Clone)]
+pub struct AtPriceContext {
+    order: SwapOrder,
+    price: Decimal,
+    terms: limit::OrderTerms,
 }
 
-impl SwapLimitDetailsContext {
+impl AtPriceContext {
     pub fn from_previous_context(
-        pair: SwapPair,
-        scope: &<SwapLimitDetails as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+        order: SwapOrder,
+        scope: &<AtPrice as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
-        let amount_side = parse_amount_side(&scope.amount_side)?;
-        let amount = pair.amount_units(amount_side, &scope.amount)?;
-        payments::validate_amount(&scope.price)
-            .map_err(|e| color_eyre::eyre::eyre!("Price: {e}"))?;
-        let price = Decimal::parse(&scope.price)
-            .ok_or_else(|| color_eyre::eyre::eyre!("Invalid price '{}'", scope.price))?;
-        let days = parse_expiry_days(&scope.expires_in_days)?;
-
-        let side = pair.side();
+        let price = parse_price(&scope.price, &order.pair)?;
         let terms = order_terms(
-            side,
-            amount_side,
-            &amount,
+            order.pair.side(),
+            order.amount_side,
+            &order.amount,
             &price,
-            pair.sell.decimals,
-            pair.receive.decimals,
+            order.pair.sell.decimals,
+            order.pair.receive.decimals,
         )
         .ok_or_else(|| color_eyre::eyre::eyre!("The amount is too small to swap at this price"))?;
+        Ok(Self {
+            order,
+            price,
+            terms,
+        })
+    }
+}
 
-        let (base, quote_symbol) = pair.price_symbols();
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = AtPriceContext)]
+#[interactive_clap(output_context = OrderExpirationContext)]
+pub struct OrderExpiration {
+    #[interactive_clap(skip_default_input_arg)]
+    /// Time with its unit, from '1 hour' to '30 days', e.g. '7 days'
+    duration: String,
+    #[interactive_clap(named_arg)]
+    /// Comment for approvers
+    comment: LimitOrderComment,
+}
+
+impl OrderExpiration {
+    fn input_duration(_context: &AtPriceContext) -> color_eyre::eyre::Result<Option<String>> {
+        let duration = inquire::Select::new("Order expires in:", EXPIRATION_CHOICES.to_vec())
+            .with_starting_cursor(DEFAULT_EXPIRATION_INDEX)
+            .prompt()?;
+        Ok(Some(duration.to_string()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OrderExpirationContext {
+    priced: AtPriceContext,
+    resting_seconds: i64,
+}
+
+impl OrderExpirationContext {
+    pub fn from_previous_context(
+        priced: AtPriceContext,
+        scope: &<OrderExpiration as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        let resting_seconds = parse_expiration(&scope.duration)?;
+        priced.print_review(resting_seconds, scope.duration.trim());
+        Ok(Self {
+            priced,
+            resting_seconds,
+        })
+    }
+}
+
+impl AtPriceContext {
+    fn print_review(&self, resting_seconds: i64, duration: &str) {
+        let Self {
+            order,
+            price,
+            terms,
+        } = self;
+        let pair = &order.pair;
+        let side = pair.side();
+        let (base, quote) = pair.price_symbols();
         let (action, bound) = match side {
             OrderSide::Sell => ("Sell", "above"),
             OrderSide::Buy => ("Buy", "below"),
         };
         tracing::info!(
             "{}",
-            format!("{action} {base} at or {bound} {price} {quote_symbol}").bold()
+            format!("{action} {base} at or {bound} {price} {quote}").bold()
         );
         tracing::info!("  Sell:          {}", pair.sell_text(&terms.pay).cyan());
         tracing::info!("  Receive:       {}", pair.receive_text(&terms.get).cyan());
         tracing::info!("  Your price:    {}", pair.price_text(&price.to_string()));
         // The order stands without a current price, so failing to read it is
         // not an error.
-        let market = pair
-            .quote(
-                amount_side,
-                &amount,
-                parse_slippage(DEFAULT_SLIPPAGE)?,
-                true,
-            )
-            .and_then(|quote| pair.quote_amounts(&quote))
-            .ok()
-            .and_then(|amounts| pair.quoted_price(&amounts));
-        match market {
+        match order.market_price() {
             Some(market) => {
                 tracing::info!(
                     "  Current price: {} (fees included)",
@@ -771,28 +991,61 @@ impl SwapLimitDetailsContext {
             }
             None => tracing::warn!("  Current price: not available"),
         }
-        let expires = chrono::Utc::now() + chrono::Duration::days(days);
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(resting_seconds);
         tracing::info!(
-            "  Expires:       {} (in {days} days, counted from now and not from the approval)",
-            expires.format("%Y-%m-%d")
+            "  Expires:       {} ({duration} from now, not from the approval)",
+            expires.format("%Y-%m-%d %H:%M UTC")
         );
         payments::warn_low_balance(&pair.sell, &terms.pay);
+    }
+}
 
-        Ok(Self(pair.proposal(
-            scope.description.clone(),
-            move |pair| {
-                let order = limit_order_request(
-                    &pair.treasury_id,
-                    side,
-                    &pair.sell_asset,
-                    &pair.receive.id,
-                    &terms,
-                    &price,
-                    days,
-                );
-                ApiClient::new(&pair.config).create_limit_order(&order)
-            },
-        )))
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = OrderExpirationContext)]
+#[interactive_clap(output_context = LimitOrderCommentContext)]
+pub struct LimitOrderComment {
+    /// Comment for approvers:
+    text: String,
+    #[interactive_clap(named_arg)]
+    /// Select network
+    network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
+}
+
+#[derive(Clone)]
+pub struct LimitOrderCommentContext(ProposalRequest);
+
+impl From<LimitOrderCommentContext> for near_cli_rs::commands::ActionContext {
+    fn from(item: LimitOrderCommentContext) -> Self {
+        item.0.into()
+    }
+}
+
+impl LimitOrderCommentContext {
+    pub fn from_previous_context(
+        previous_context: OrderExpirationContext,
+        scope: &<LimitOrderComment as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        let OrderExpirationContext {
+            priced:
+                AtPriceContext {
+                    order,
+                    price,
+                    terms,
+                },
+            resting_seconds,
+        } = previous_context;
+        Ok(Self(order.pair.proposal(scope.text.clone(), move |pair| {
+            let request = limit_order_request(
+                &pair.treasury_id,
+                pair.side(),
+                &pair.sell_asset,
+                &pair.receive.id,
+                &terms,
+                &price,
+                resting_seconds,
+            );
+            ApiClient::new(&pair.config).create_limit_order(&request)
+        })))
     }
 }
 
@@ -804,7 +1057,7 @@ fn limit_order_request(
     receive_asset: &str,
     terms: &limit::OrderTerms,
     price: &Decimal,
-    days: i64,
+    resting_seconds: i64,
 ) -> serde_json::Value {
     let (side, base, quote, quantity) = match side {
         OrderSide::Sell => ("SELL", sell_asset, receive_asset, &terms.pay),
@@ -817,7 +1070,7 @@ fn limit_order_request(
         "quoteAsset": quote,
         "quantity": quantity.to_string(),
         "price": price.to_string(),
-        "restingSeconds": days * DAY_SECONDS,
+        "restingSeconds": resting_seconds,
     })
 }
 
@@ -897,7 +1150,7 @@ mod tests {
             "nep141:usdc",
             &terms,
             &price,
-            7,
+            7 * DAY_SECONDS,
         );
         assert_eq!(
             sell,
@@ -913,24 +1166,42 @@ mod tests {
             "nep141:near",
             &terms,
             &price,
-            7,
+            7 * DAY_SECONDS,
         );
         assert_eq!(buy["baseAsset"], "nep141:near");
         assert_eq!(buy["quantity"], "250");
     }
 
     #[test]
-    fn validates_limits_like_the_web_app() {
-        assert_eq!(parse_slippage("0.5").unwrap(), 50);
-        assert_eq!(parse_slippage("1%").unwrap(), 100);
-        for input in ["0", "51", "-1", "abc", ""] {
-            assert!(parse_slippage(input).is_err(), "{input}");
+    fn values_must_carry_their_unit() {
+        assert_eq!(split_amount(" 10  NEAR ").unwrap(), ("10", "NEAR"));
+        for input in ["10", "NEAR", "", "10NEAR"] {
+            let error = split_amount(input).unwrap_err().to_string();
+            assert!(error.contains("'10 NEAR'"), "{error}");
         }
-        assert_eq!(parse_expiry_days("30").unwrap(), 30);
-        for input in ["0", "31", "1.5", ""] {
-            assert!(parse_expiry_days(input).is_err(), "{input}");
+
+        assert_eq!(parse_price_deviation("0.5%").unwrap(), 50);
+        assert_eq!(parse_price_deviation("1 %").unwrap(), 100);
+        for input in ["0.5", "0%", "51%", "-1%", "%", ""] {
+            assert!(parse_price_deviation(input).is_err(), "{input}");
         }
-        assert!(parse_amount_side("Sell").is_ok());
-        assert!(parse_amount_side("buy").is_err());
+
+        assert_eq!(parse_expiration("7 days").unwrap(), 604_800);
+        assert_eq!(parse_expiration("1 week").unwrap(), 604_800);
+        assert_eq!(parse_expiration("1 hour").unwrap(), 3_600);
+        for input in [
+            "7",
+            "0 days",
+            "31 days",
+            "1.5 days",
+            "7 minutes",
+            "days",
+            "",
+        ] {
+            assert!(parse_expiration(input).is_err(), "{input}");
+        }
+        for choice in EXPIRATION_CHOICES {
+            assert!(parse_expiration(choice).is_ok(), "{choice}");
+        }
     }
 }

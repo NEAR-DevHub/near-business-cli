@@ -116,9 +116,11 @@ near-business payments acme.sputnik-dao.near send NEAR details 0.1 near.com near
 Pay many recipients with one request, up to 500:
 
 ```sh
-near-business payments <treasury> bulk <token> details <csv-file> <destination-network> '<description>' \
+near-business payments <treasury> bulk <token> from-csv <csv-file> to-network <network> comment '<comment>' \
   network-config mainnet sign-with-access-key-file <key-file> send
 ```
+
+`<network>` is a name such as `base`, `solana` or `near`, or `near.com` to pay near.com accounts.
 
 The CSV file has one `recipient,amount` row per payment and an optional header:
 
@@ -137,32 +139,33 @@ near-business payments <treasury> enable-bulk network-config mainnet sign-with-a
 Swap at the current price:
 
 ```sh
-near-business swap <treasury> quote <sell-token> <receive-token> details <sell|receive> <amount>
-near-business swap <treasury> market <sell-token> <receive-token> details <sell|receive> <amount> <price-deviation-limit> '<description>' \
+near-business swap <treasury> at-current-price sell '10 NEAR' to-receive USDC@near with-max-price-deviation '0.5%' comment '<comment>' \
   network-config mainnet sign-with-access-key-file <key-file> send
 ```
 
-- `quote` only shows the price. `market` creates the request.
-- `<receive-token>`: a symbol, with the network when the token exists on several, e.g. `BTC` or `USDC@near`.
-- `<sell|receive>`: which amount is exact. `sell 10` sells exactly 10; `receive 10` receives exactly 10.
-- `<price-deviation-limit>`: in percent, e.g. `0.5`. If the price moves more than this before the approval, the swap is cancelled and nothing is spent.
+If the price moves more than the maximum deviation before the approval, the swap is cancelled and nothing is spent.
 
-Swap at your own price, with a limit order:
+Swap at your own price, with a limit order that waits for it:
 
 ```sh
-near-business swap <treasury> limit <sell-token> <receive-token> details <sell|receive> <amount> <price> <expires-in-days> '<description>' \
+near-business swap <treasury> place-limit-order sell '10 NEAR' to-receive USDC@near at-price 2.5 with-order-expiration '7 days' comment '<comment>' \
   network-config mainnet sign-with-access-key-file <key-file> send
 ```
 
-- `<price>`: the price of one token in the stablecoin of the pair, whichever side it is on. Without a stablecoin, or with two, it is the price of the received token in the sold one. The CLI prints it as `1 NEAR = 2.5 USDC` next to the current price.
-- `<expires-in-days>`: 1 to 30, counted from now and not from the approval.
+- `at-price`: the price of one token in the stablecoin of the pair, whichever side it is on: here, 1 NEAR = 2.5 USDC. Without a stablecoin, or with two, it is what one received token costs in the sold one. You can name the token to be sure, e.g. `at-price '2.5 USDC'`; the CLI rejects the wrong one.
+- `with-order-expiration`: from `'1 hour'` to `'30 days'`, counted from now and not from the approval.
 
-Example, sell 10 NEAR when the price reaches 2.5 USDC, within 7 days:
+See the current price without creating a request:
 
 ```sh
-near-business swap acme.sputnik-dao.near limit NEAR USDC@near details sell 10 2.5 7 'Take profit' \
-  network-config mainnet sign-with-access-key-file ~/.near-credentials/implicit/<account-id>.json send
+near-business swap <treasury> show-price sell '10 NEAR' to-receive USDC@near
 ```
+
+In all three commands:
+
+- An amount always includes its token: `'10 NEAR'`, not `10`.
+- To set the amount you receive instead, write `receive '25 USDC@near' by-selling NEAR` in place of `sell '10 NEAR' to-receive USDC@near`.
+- A token to receive needs its network when it exists on several, e.g. `USDC@near`. `BTC` alone is enough.
 
 On success the CLI prints `Delegate action relayed successfully!` and a `View proposal: <url>` link to the new request.
 
