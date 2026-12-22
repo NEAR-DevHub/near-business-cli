@@ -1,6 +1,18 @@
-use crate::api::ApiClient;
+use std::time::{Duration, Instant};
+
+use crate::api::{ApiClient, RelayReply};
 use crate::config::NearBusinessConfig;
 use colored::Colorize;
+
+/// Waits between reads of a pending submission, as in the web app; the last
+/// one repeats.
+const POLL_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+/// How long to wait for a pending submission before leaving it to the user.
+const MAX_WAIT: Duration = Duration::from_secs(5 * 60);
 
 #[tracing::instrument(name = "Building relay callback ...", skip_all)]
 pub fn build_relay_callback(
@@ -36,50 +48,87 @@ pub fn build_relay_callback(
             );
         }
 
-        let resp = api.relay_delegate_action(&relay_body)?;
-        let success = resp
-            .get("success")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let reply = match api.relay_delegate_action(&relay_body) {
+            RelayReply::Pending { submission_id } => await_submission(&api, &submission_id),
+            reply => reply,
+        };
+        report(reply, &treasury_id, proposal_id)
+    })
+}
 
-        if success {
+/// Reads a pending submission until it is settled or the wait runs out.
+#[tracing::instrument(name = "Waiting for the transaction to complete ...", skip_all)]
+fn await_submission(api: &ApiClient, submission_id: &str) -> RelayReply {
+    tracing::info!("Accepted, but not completed yet. Waiting ...");
+    let started = Instant::now();
+    let mut last_error = None;
+    for attempt in 0.. {
+        let delay = POLL_DELAYS[attempt.min(POLL_DELAYS.len() - 1)];
+        if started.elapsed() + delay > MAX_WAIT {
+            break;
+        }
+        std::thread::sleep(delay);
+        match api.get_relay_submission(submission_id) {
+            Ok(RelayReply::Pending { .. }) => last_error = None,
+            Ok(reply) => return reply,
+            // A failed read says nothing about the transaction: keep trying.
+            Err(e) => last_error = Some(e),
+        }
+    }
+    RelayReply::Unknown(match last_error {
+        Some(e) => format!("its state could not be read: {e}"),
+        None => format!(
+            "it is still in progress after {} minutes",
+            MAX_WAIT.as_secs() / 60
+        ),
+    })
+}
+
+fn report(
+    reply: RelayReply,
+    treasury_id: &str,
+    voted_on: Option<u64>,
+) -> color_eyre::eyre::Result<()> {
+    let requests_url = format!("{}/{}/requests", crate::config::APP_BASE_URL, treasury_id);
+    match reply {
+        RelayReply::Succeeded { proposal_ids } => {
             tracing::info!(
                 "{} Delegate action relayed successfully!",
                 "✓".green().bold()
             );
-
-            let pid = proposal_id.or_else(|| {
-                resp.get("proposalId")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| resp.get("proposal_id").and_then(|v| v.as_u64()))
-                    .or_else(|| resp.get("lastProposalId").and_then(|v| v.as_u64()))
-            });
-
-            if let Some(pid) = pid {
-                tracing::info!(
-                    "View proposal: {}",
-                    format!(
-                        "{}/{}/requests/{}",
-                        crate::config::APP_BASE_URL,
-                        treasury_id,
-                        pid
-                    )
-                    .cyan()
-                );
-            } else {
-                tracing::info!(
-                    "View treasury: {}",
-                    format!("{}/{}/requests", crate::config::APP_BASE_URL, treasury_id).cyan()
-                );
+            match voted_on.or(proposal_ids.last().copied()) {
+                Some(id) => {
+                    tracing::info!("View proposal: {}", format!("{requests_url}/{id}").cyan());
+                }
+                None => tracing::info!("View treasury: {}", requests_url.cyan()),
             }
-        } else {
-            let error = resp
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            return Err(color_eyre::eyre::eyre!("Relay failed: {}", error));
+            Ok(())
         }
-
-        Ok(())
-    })
+        RelayReply::Failed(reason) => Err(color_eyre::eyre::eyre!(
+            "Relay failed, nothing was changed: {reason}"
+        )),
+        RelayReply::Unknown(reason)
+        | RelayReply::Pending {
+            submission_id: reason,
+        } => {
+            let (done, repeat) = match voted_on {
+                Some(id) => (
+                    format!(
+                        "whether the vote was counted: `near-business requests {treasury_id} view {id}`"
+                    ),
+                    "Vote again only if it was not.",
+                ),
+                None => (
+                    format!(
+                        "whether the request exists: `near-business requests {treasury_id} pending`"
+                    ),
+                    "Running the command again could create the same request twice.",
+                ),
+            };
+            Err(color_eyre::eyre::eyre!(
+                "Result unknown: the transaction may still go through ({reason}).\n\
+                 Do not run this command again yet. Wait a few minutes, then check {done}. {repeat}"
+            ))
+        }
+    }
 }

@@ -576,7 +576,7 @@ impl ApiClient {
     }
 
     #[tracing::instrument(name = "Relaying delegate action ...", skip_all)]
-    pub fn relay_delegate_action(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
+    pub fn relay_delegate_action(&self, body: &serde_json::Value) -> RelayReply {
         tracing::info!(
             target: "near_teach_me",
             parent: &tracing::Span::none(),
@@ -588,24 +588,137 @@ impl ApiClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("<none>")
         );
-        let resp = self
-            .post("/relay/delegate-action")
-            .json(body)
-            .send()
-            .wrap_err("Failed to relay delegate action")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().unwrap_or_default();
-            return Err(eyre!("Relay failed ({}): {}", status, text));
-        }
-        let result: serde_json::Value = resp.json().wrap_err("Failed to parse relay response")?;
+        let response = self.post("/relay/delegate-action").json(body).send();
+        let (status, body) = match response {
+            Ok(response) => {
+                let status = response.status();
+                match response.text() {
+                    Ok(body) => (status, body),
+                    Err(e) => return RelayReply::Unknown(format!("the reply was cut off: {e}")),
+                }
+            }
+            // Never reached the backend, so there is nothing to look for.
+            Err(e) if e.is_connect() || e.is_builder() => {
+                return RelayReply::Failed(format!("could not reach Near Business: {e}"));
+            }
+            Err(e) => return RelayReply::Unknown(format!("no reply from Near Business: {e}")),
+        };
         tracing::info!(
             target: "near_teach_me",
             parent: &tracing::Span::none(),
-            "Relay response:\n{}",
-            serde_json::to_string_pretty(&result).unwrap_or_default()
+            "Relay response ({status}):\n{body}",
         );
-        Ok(result)
+        RelayReply::from_response(status, &body)
+    }
+
+    /// Current state of a submission the relay answered `Pending` for. An
+    /// error means the state could not be read, not that the relay failed.
+    pub fn get_relay_submission(&self, submission_id: &str) -> Result<RelayReply> {
+        let resp = self
+            .get(&format!("/relay/submissions/{submission_id}"))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .wrap_err("Failed to read the submission")?;
+        let status = resp.status();
+        let body = resp.text().wrap_err("Failed to read the submission")?;
+        if !status.is_success() {
+            return Err(eyre!("Read submission failed ({}): {}", status, body));
+        }
+        let submission = serde_json::from_str(&body).wrap_err("Unexpected submission status")?;
+        Ok(RelayReply::from_submission(submission))
+    }
+}
+
+/// What is known about a relayed transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayReply {
+    /// On chain. Proposal ids are missing when the backend didn't find them.
+    Succeeded { proposal_ids: Vec<u64> },
+    /// Accepted and still being sent.
+    Pending { submission_id: String },
+    /// Certainly without effect, so it is safe to try again.
+    Failed(String),
+    /// May or may not take effect. Never offer to try again: that could
+    /// create the same request twice.
+    Unknown(String),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelaySubmission {
+    submission_id: String,
+    state: String,
+    #[serde(default)]
+    proposal_ids: Option<Vec<u64>>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+impl RelayReply {
+    fn from_response(status: reqwest::StatusCode, body: &str) -> Self {
+        let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+
+        if status == reqwest::StatusCode::ACCEPTED {
+            return match serde_json::from_value(json) {
+                Ok(submission) => Self::from_submission(submission),
+                Err(_) => Self::Unknown(format!("unexpected reply ({status}): {body}")),
+            };
+        }
+        if status.is_success() {
+            return match json.get("success").and_then(|v| v.as_bool()) {
+                Some(true) => Self::Succeeded {
+                    proposal_ids: json
+                        .get("proposalIds")
+                        .and_then(|ids| serde_json::from_value(ids.clone()).ok())
+                        .unwrap_or_default(),
+                },
+                Some(false) => Self::Failed(body.to_string()),
+                None => Self::Unknown(format!("unexpected reply ({status}): {body}")),
+            };
+        }
+        match json.get("error").filter(|error| error.is_object()) {
+            Some(error) => Self::from_error(error),
+            // A plain rejection comes from the backend before it sends
+            // anything. A server error without the backend's own error body
+            // may come from a proxy that gave up waiting.
+            None if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT => {
+                Self::Failed(format!("{status}: {body}"))
+            }
+            None => Self::Unknown(format!("{status}: {body}")),
+        }
+    }
+
+    fn from_submission(submission: RelaySubmission) -> Self {
+        match submission.state.as_str() {
+            "succeeded" => Self::Succeeded {
+                proposal_ids: submission.proposal_ids.unwrap_or_default(),
+            },
+            "pending" => Self::Pending {
+                submission_id: submission.submission_id,
+            },
+            "failed" => match &submission.error {
+                Some(error) => Self::from_error(error),
+                None => Self::Failed("the transaction was not sent".to_string()),
+            },
+            // `manual_review`, or a state this version doesn't know.
+            state => Self::Unknown(format!("submission state: {state}")),
+        }
+    }
+
+    /// The backend's `{ code, funds_state, retryable, details }`.
+    fn from_error(error: &serde_json::Value) -> Self {
+        let text = |pointer: &str| error.pointer(pointer).and_then(|v| v.as_str());
+        let mut message = text("/code").unwrap_or("unknown error").to_string();
+        if let Some(reason) = text("/details/reason") {
+            message.push_str(&format!(" ({reason})"));
+        }
+        if let Some(tx_hash) = text("/details/tx_hash") {
+            message.push_str(&format!(", transaction {tx_hash}"));
+        }
+        match text("/funds_state") {
+            Some("none" | "not_sent" | "failed_onchain") => Self::Failed(message),
+            _ => Self::Unknown(message),
+        }
     }
 }
 
@@ -616,4 +729,99 @@ pub struct CreateAddressBookEntryRequest {
     pub address: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(status: u16, body: &str) -> RelayReply {
+        RelayReply::from_response(reqwest::StatusCode::from_u16(status).unwrap(), body)
+    }
+
+    #[test]
+    fn success_carries_the_proposal_ids() {
+        assert_eq!(
+            reply(200, r#"{"success":true,"proposalIds":[42],"txHash":"h"}"#),
+            RelayReply::Succeeded {
+                proposal_ids: vec![42]
+            }
+        );
+        assert_eq!(
+            reply(200, r#"{"success":true,"txHash":"h"}"#),
+            RelayReply::Succeeded {
+                proposal_ids: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn accepted_is_pending_and_not_a_failure() {
+        assert_eq!(
+            reply(
+                202,
+                r#"{"submissionId":"s-1","treasuryId":"t","state":"pending"}"#
+            ),
+            RelayReply::Pending {
+                submission_id: "s-1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn only_certain_failures_are_failures() {
+        let error = |funds_state: &str| {
+            format!(
+                r#"{{"error":{{"code":"X","funds_state":"{funds_state}","retryable":false,"details":{{"tx_hash":"h","reason":"R"}}}}}}"#
+            )
+        };
+        for state in ["none", "not_sent", "failed_onchain"] {
+            assert_eq!(
+                reply(422, &error(state)),
+                RelayReply::Failed("X (R), transaction h".to_string()),
+                "{state}"
+            );
+        }
+        for state in ["unknown", "something_new"] {
+            assert!(
+                matches!(reply(504, &error(state)), RelayReply::Unknown(_)),
+                "{state}"
+            );
+        }
+        assert!(matches!(
+            reply(400, "Invalid action"),
+            RelayReply::Failed(_)
+        ));
+        // From a proxy: the backend may still be working on it.
+        for status in [408, 500, 502, 504] {
+            assert!(
+                matches!(reply(status, "<html>"), RelayReply::Unknown(_)),
+                "{status}"
+            );
+        }
+        assert!(matches!(reply(200, "<html>"), RelayReply::Unknown(_)));
+    }
+
+    #[test]
+    fn submission_states() {
+        let submission = |json: &str| {
+            RelayReply::from_submission(serde_json::from_str::<RelaySubmission>(json).unwrap())
+        };
+        assert_eq!(
+            submission(r#"{"submissionId":"s","state":"succeeded","proposalIds":[7]}"#),
+            RelayReply::Succeeded {
+                proposal_ids: vec![7]
+            }
+        );
+        assert_eq!(
+            submission(
+                r#"{"submissionId":"s","state":"failed","error":{"code":"TX_FAILED","funds_state":"failed_onchain"}}"#
+            ),
+            RelayReply::Failed("TX_FAILED".to_string())
+        );
+        assert!(matches!(
+            submission(r#"{"submissionId":"s","state":"manual_review"}"#),
+            RelayReply::Unknown(_)
+        ));
+    }
 }

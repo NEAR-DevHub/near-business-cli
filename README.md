@@ -199,6 +199,8 @@ near-business requests <treasury> reject <request-id> network-config mainnet sig
 ### Troubleshooting
 
 - `The input device is not a TTY`: an argument is missing. Compare the command with the forms above, or run `near-business <command> --help`.
+- `Result unknown: the transaction may still go through`: do not repeat the command, or the same request could be created twice. Wait a few minutes and look for it with `near-business requests <treasury> pending`.
+- `Relay failed, nothing was changed`: it is safe to try again once the reason is fixed.
 - `Not logged in`: run `near-business auth login` again.
 - Add `--teach-me` before the command (`near-business --teach-me assets <treasury>`) for verbose output.
 
