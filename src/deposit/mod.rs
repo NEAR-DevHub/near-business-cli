@@ -68,7 +68,8 @@ impl DepositAssetContext {
 
         let catalog = api.get_deposit_tokens()?;
         let mut asset = catalog::find_deposit_asset(&catalog.assets, &scope.token)
-            .ok_or_else(|| color_eyre::eyre::eyre!("Token '{}' can't be deposited.", scope.token))?
+            .ok_or_else(|| color_eyre::eyre::eyre!("Token '{}' can't be deposited. See `near-business supported-tokens for-deposits`.",
+                    scope.token))?
             .clone();
         asset.networks.retain(catalog::is_deposit_supported);
 

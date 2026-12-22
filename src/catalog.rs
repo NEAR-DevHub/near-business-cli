@@ -124,7 +124,7 @@ pub fn resolve_receive_token<'a>(
     match matches.as_slice() {
         [token] => Ok(token),
         [] if same_symbol.is_empty() => Err(color_eyre::eyre::eyre!(
-            "Token '{query}' can't be received in a swap. Check the symbol, or use an asset id such as nep141:wrap.near."
+            "Token '{query}' can't be received in a swap. See `near-business supported-tokens for-swaps`."
         )),
         [] => Err(color_eyre::eyre::eyre!(
             "{symbol} is not available on '{}'. Available: {}",

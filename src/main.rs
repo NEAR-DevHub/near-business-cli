@@ -21,6 +21,7 @@ mod recipient;
 mod relay;
 mod requests;
 mod roles;
+mod supported_tokens;
 mod swap;
 mod treasury;
 mod types;
@@ -101,6 +102,11 @@ pub enum Command {
     #[strum_discriminants(strum(message = "deposit        -   Get a deposit address"))]
     /// Get a deposit address
     Deposit(self::deposit::Deposit),
+    #[strum_discriminants(strum(
+        message = "supported-tokens - List tokens and networks for deposits, payments and swaps"
+    ))]
+    /// List tokens and networks for deposits, payments and swaps
+    SupportedTokens(self::supported_tokens::SupportedTokens),
     #[strum_discriminants(strum(message = "address-book   -   Manage address book"))]
     /// Manage address book
     AddressBook(self::address_book::AddressBook),

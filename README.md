@@ -39,9 +39,59 @@ Run `near-business` with no arguments for an interactive menu, or `near-business
 
 After each interactive run the CLI prints the equivalent one-line command ("Your console command: …"), so you can reuse it in scripts.
 
+### Most helpful commands
+
+You can stop after any part of a command in a terminal, and the CLI asks for the rest.
+
+| I want to … | Command |
+|---|---|
+| See my treasuries | `near-business treasury list` |
+| See balances | `near-business assets <treasury>` |
+| See what waits for my vote | `near-business requests <treasury> pending` |
+| Look at a request, then vote | `near-business requests <treasury> view 42`, then `approve 42` or `reject 42` |
+| Pay someone | `near-business payments <treasury> send '5 USDC' to-network base to-recipient 0x...` |
+| Pay a list of people | `near-business payments <treasury> bulk USDC from-csv payroll.csv to-network near.com` |
+| Check a price | `near-business swap <treasury> show-price sell '10 NEAR' to-receive USDC@near` |
+| Swap now | `near-business swap <treasury> at-current-price sell '10 NEAR' to-receive USDC@near` |
+| Swap when the price is right | `near-business swap <treasury> place-limit-order sell '10 NEAR' to-receive USDC@near at-price 2.5` |
+| Top up the treasury | `near-business deposit <treasury> USDC from-network base` |
+| Know which tokens and networks work | `near-business supported-tokens for-payments` (or `for-deposits`, `for-swaps`) |
+| Export transactions for accounting | `near-business export-history <treasury> from-date 2026-11-01 to-date 2026-11-30 to-file november.csv` |
+
+Payments and swaps create a request. Funds move only after enough members approve it.
+
 ## Using from scripts and AI agents
 
 Scripts and AI agents usually run without a terminal (no TTY). There the CLI cannot ask questions, so any missing argument fails with `The input device is not a TTY`. Always pass the whole command.
+
+### Best practices
+
+Before a request:
+
+- **Use your own account.** Sign in with an account and key made for the script or agent, and ask for only the roles it needs. Never use a person's key, and never print or share a key file or the CLI's config file, which holds the session token.
+- **Look names up, don't guess.** Take token symbols from `assets` and networks from `supported-tokens`. If the user's words don't make the network clear, ask: funds sent on the wrong network can be lost.
+- **Check the price first.** Run `swap … show-price` before a swap or limit order. It creates nothing.
+- **Confirm with the user** what will be paid or swapped, how much and to whom, in one plain sentence.
+- **Test a new recipient with a small amount** before a large payment.
+- **Write a useful comment.** It is what approvers see, e.g. `comment 'Invoice 1042, November hosting'`.
+
+After a request:
+
+- **Check the exit code.** `0` means it worked. Tables go to standard output, messages and errors to standard error.
+- **Never blindly retry.** `Relay failed, nothing was changed` is safe to retry once the reason is fixed. `Result unknown` is not: look in `requests <treasury> pending` first, or the same request could be created twice.
+- **Give the user the link.** Every new request prints `View proposal: <url>`. Say that nothing moves until enough members approve it.
+
+Before a vote, run `requests <treasury> view <request-id>`. Confidential requests show no amounts or recipients there, so have the user check the details in the web app.
+
+### Look up tokens and networks
+
+```sh
+near-business supported-tokens for-deposits   # tokens to deposit, and networks to deposit from
+near-business supported-tokens for-payments   # tokens to send, and networks to pay recipients on
+near-business supported-tokens for-swaps      # tokens to receive in a swap
+```
+
+They need no sign-in and print the exact names the other commands take. You can send or sell only the tokens the treasury holds, listed by `near-business assets <treasury>`.
 
 ### Sign in
 
@@ -76,7 +126,7 @@ near-business requests <treasury> view <request-id>
 near-business deposit <treasury> <token> from-network <network>
 ```
 
-- `<token>`: a symbol, e.g. `USDC`.
+- `<token>`: a symbol, e.g. `USDC`. `supported-tokens for-deposits` lists them all with their networks.
 - `<network>`: the network the deposit is sent on, e.g. `base`, `solana`, `near` or `bnb-smart-chain`. Use `near.com` for a deposit from another near.com account.
 
 The CLI prints the address, plus the memo and the minimum amount when there is one. If it prints a memo, the deposit must include it.
@@ -119,7 +169,7 @@ near-business payments <treasury> send '<amount> <token>' to-network <network> t
 - `to-network` and `to-recipient`:
   - `near.com`: the recipient's NEAR Intents (near.com) balance. Write the recipient as `nearcom:<account>`, e.g. `nearcom:alice.near`.
   - `near`: a NEAR account, e.g. `alice.near`.
-  - another chain by name, e.g. `base` or `solana`, with an address on that chain.
+  - another chain by name, e.g. `base` or `solana`, with an address on that chain. `supported-tokens for-payments` lists the networks of each token.
 - `comment`: a short memo shown to approvers.
 
 Example, 0.1 NEAR to `frol.near`'s near.com balance:
@@ -177,7 +227,7 @@ In all three commands:
 
 - An amount always includes its token: `'10 NEAR'`, not `10`.
 - To set the amount you receive instead, write `receive '25 USDC@near' by-selling NEAR` in place of `sell '10 NEAR' to-receive USDC@near`.
-- A token to receive needs its network when it exists on several, e.g. `USDC@near`. `BTC` alone is enough.
+- A token to receive needs its network when it exists on several, e.g. `USDC@near`. `BTC` alone is enough. `supported-tokens for-swaps` lists them all.
 
 On success the CLI prints `Delegate action relayed successfully!` and a `View proposal: <url>` link to the new request.
 
