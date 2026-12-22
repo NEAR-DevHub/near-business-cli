@@ -90,7 +90,7 @@ impl AddressBookListContext {
 
         let mut table = prettytable::Table::new();
         table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
-        table.set_titles(prettytable::row![bFc => "Name", "Address", "Networks", "Note"]);
+        table.set_titles(prettytable::row![bFc => "Name", "Address", "Networks", "Note", "ID"]);
 
         for entry in &entries {
             table.add_row(prettytable::row![
@@ -98,6 +98,7 @@ impl AddressBookListContext {
                 entry.address,
                 entry.networks.join(", "),
                 entry.note.as_deref().unwrap_or("-"),
+                entry.id,
             ]);
         }
         tracing_indicatif::suspend_tracing_indicatif(|| table.printstd());
@@ -112,18 +113,47 @@ impl AddressBookListContext {
 #[interactive_clap(input_context = TreasuryContext)]
 #[interactive_clap(output_context = AddressBookAddContext)]
 pub struct AddressBookAdd {
-    /// Contact name
+    /// Contact name, e.g. 'Alice'
     name: String,
-    /// Account/wallet address
-    address: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Network (e.g. near, ethereum)
-    network: String,
+    #[interactive_clap(named_arg)]
+    /// Network the address is on
+    on_network: AddressBookNetwork,
 }
 
-impl AddressBookAdd {
-    fn input_network(_context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
-        let options = vec!["near", "ethereum", "bitcoin", "solana", "other"];
+#[derive(Debug, Clone)]
+pub struct AddressBookAddContext {
+    context: TreasuryContext,
+    name: String,
+}
+
+impl AddressBookAddContext {
+    pub fn from_previous_context(
+        context: TreasuryContext,
+        scope: &<AddressBookAdd as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        context.config.require_auth()?;
+        Ok(Self {
+            context,
+            name: scope.name.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = AddressBookAddContext)]
+#[interactive_clap(output_context = AddressBookNetworkContext)]
+pub struct AddressBookNetwork {
+    #[interactive_clap(skip_default_input_arg)]
+    /// Network name (e.g. near, ethereum), or "near.com" for a near.com account
+    network: String,
+    #[interactive_clap(named_arg)]
+    /// The contact's address
+    with_address: AddressBookAddress,
+}
+
+impl AddressBookNetwork {
+    fn input_network(_context: &AddressBookAddContext) -> color_eyre::eyre::Result<Option<String>> {
+        let options = vec!["near", "near.com", "ethereum", "bitcoin", "solana", "other"];
         let selection = inquire::Select::new("Select network:", options).prompt()?;
         if selection == "other" {
             let custom = inquire::Text::new("Enter network name:").prompt()?;
@@ -135,24 +165,64 @@ impl AddressBookAdd {
 }
 
 #[derive(Debug, Clone)]
-pub struct AddressBookAddContext;
+pub struct AddressBookNetworkContext {
+    contact: AddressBookAddContext,
+    network: String,
+    destination: Destination,
+}
 
-impl AddressBookAddContext {
-    #[tracing::instrument(name = "Adding address book entry ...", skip_all)]
+impl AddressBookNetworkContext {
     pub fn from_previous_context(
-        previous_context: TreasuryContext,
-        scope: &<AddressBookAdd as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+        contact: AddressBookAddContext,
+        scope: &<AddressBookNetwork as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
-        let treasury_id = &previous_context.treasury_id;
-        previous_context.config.require_auth()?;
-        let api = ApiClient::new(&previous_context.config);
-
-        let network = scope.network.trim();
+        let network = scope.network.trim().to_string();
         let destination = if network.eq_ignore_ascii_case("near.com") {
             Destination::NearCom
         } else {
-            Destination::Chain(Blockchain::from_network(network))
+            Destination::Chain(Blockchain::from_network(&network))
         };
+        Ok(Self {
+            contact,
+            network,
+            destination,
+        })
+    }
+}
+
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = AddressBookNetworkContext)]
+#[interactive_clap(output_context = AddressBookAddressContext)]
+pub struct AddressBookAddress {
+    #[interactive_clap(skip_default_input_arg)]
+    /// Address on the network; for near.com, a NEAR account with the `nearcom:` prefix (e.g. nearcom:alice.near)
+    address: String,
+}
+
+impl AddressBookAddress {
+    fn input_address(
+        context: &AddressBookNetworkContext,
+    ) -> color_eyre::eyre::Result<Option<String>> {
+        crate::payments::prompt_recipient(context.destination)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AddressBookAddressContext;
+
+impl AddressBookAddressContext {
+    #[tracing::instrument(name = "Adding address book entry ...", skip_all)]
+    pub fn from_previous_context(
+        previous_context: AddressBookNetworkContext,
+        scope: &<AddressBookAddress as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        let AddressBookNetworkContext {
+            contact: AddressBookAddContext { context, name },
+            network,
+            destination,
+        } = previous_context;
+        let api = ApiClient::new(&context.config);
+
         let account = validate_recipient(&scope.address, destination)
             .map_err(|e| color_eyre::eyre::eyre!(e))?;
         // Stored the way the web app stores it: near.com entries keep the prefix.
@@ -163,18 +233,18 @@ impl AddressBookAddContext {
         };
 
         let entry = CreateAddressBookEntryRequest {
-            name: scope.name.clone(),
+            name: name.clone(),
             address: address.clone(),
-            networks: vec![scope.network.clone()],
+            networks: vec![network],
             note: None,
         };
 
-        api.create_address_book_entries(treasury_id, vec![entry])?;
+        api.create_address_book_entries(&context.treasury_id, vec![entry])?;
 
         tracing::info!(
             "{} Added {} ({}) to address book",
             "✓".green().bold(),
-            scope.name.cyan(),
+            name.cyan(),
             address
         );
 
@@ -189,7 +259,7 @@ impl AddressBookAddContext {
 #[interactive_clap(output_context = AddressBookRemoveContext)]
 pub struct AddressBookRemove {
     #[interactive_clap(skip_default_input_arg)]
-    /// Entry ID to remove
+    /// ID of the entry to remove, from `address-book <treasury> list`
     entry_id: String,
 }
 

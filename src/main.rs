@@ -12,6 +12,7 @@ mod auth;
 mod catalog;
 mod config;
 mod deposit;
+mod legacy;
 mod members;
 mod payments;
 mod proposal;
@@ -127,7 +128,20 @@ fn main() -> color_eyre::eyre::Result<()> {
     let config = config::NearBusinessConfig::load()?;
     let near_config = near_cli_rs::config::Config::get_config_toml()?;
 
-    let cli = match Cmd::try_parse() {
+    let args: Vec<String> = std::env::args().collect();
+    let args = match legacy::translate(&args) {
+        Some(current) => {
+            eprintln!(
+                "{} this command form is deprecated. Use:\n  near-business {}\n",
+                "Warning:".yellow(),
+                shell_words::join(&current[1..])
+            );
+            current
+        }
+        None => args,
+    };
+
+    let cli = match Cmd::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => error.exit(),
     };

@@ -12,7 +12,9 @@ use crate::amounts::{Decimal, format_units};
 use crate::api::ApiClient;
 use crate::catalog;
 use crate::config::{NearBusinessConfig, NearBusinessContext, TreasuryContext};
-use crate::payments::{self, PaymentTokenContext};
+use crate::payments::{
+    self, PaymentTokenContext, prompt_amount_of, prompt_positive_number, split_amount,
+};
 use crate::proposal::ProposalRequest;
 use crate::types::{BridgeNetwork, Policy, SimplifiedToken, TokenResidency};
 use colored::Colorize;
@@ -402,20 +404,6 @@ fn to_units(amount: &str, symbol: &str, decimals: u8) -> color_eyre::eyre::Resul
         .map_err(|_| color_eyre::eyre::eyre!("Invalid amount '{amount}'"))
 }
 
-/// Splits `10 NEAR` into the number and the token. The token is required: a
-/// bare number doesn't say what it counts.
-fn split_amount(input: &str) -> color_eyre::eyre::Result<(&str, &str)> {
-    input
-        .trim()
-        .split_once(char::is_whitespace)
-        .map(|(amount, token)| (amount, token.trim()))
-        .ok_or_else(|| {
-            color_eyre::eyre::eyre!(
-                "'{input}' needs an amount and its token, for example '10 NEAR'"
-            )
-        })
-}
-
 impl SellAmount {
     fn load(context: TreasuryContext, amount: &str) -> color_eyre::eyre::Result<Self> {
         let (amount, token) = split_amount(amount)?;
@@ -462,15 +450,6 @@ impl ReceiveAmount {
     fn prompt(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
         prompt_amount_of(prompt_receive_token(&context.config)?)
     }
-}
-
-/// Asks how much of the picked token; returns `<amount> <token>`.
-fn prompt_amount_of(token: Option<String>) -> color_eyre::eyre::Result<Option<String>> {
-    let Some(token) = token else {
-        return Ok(None);
-    };
-    let amount = prompt_positive_number(&format!("Amount of {token}:"), None)?;
-    Ok(amount.map(|amount| format!("{amount} {token}")))
 }
 
 /// The start of every swap command, in a module of its own. It names both
@@ -686,22 +665,6 @@ swap_command!(
 );
 
 // --- Shared inputs ---
-
-fn prompt_positive_number(
-    message: &str,
-    default: Option<&str>,
-) -> color_eyre::eyre::Result<Option<String>> {
-    let mut prompt = inquire::Text::new(message).with_validator(|input: &str| {
-        Ok(match payments::validate_amount(input) {
-            Ok(()) => inquire::validator::Validation::Valid,
-            Err(msg) => inquire::validator::Validation::Invalid(msg.into()),
-        })
-    });
-    if let Some(default) = default {
-        prompt = prompt.with_default(default);
-    }
-    Ok(Some(prompt.prompt()?.trim().to_string()))
-}
 
 /// `0.5%` to basis points, within the web app's limits.
 fn parse_price_deviation(input: &str) -> color_eyre::eyre::Result<u32> {

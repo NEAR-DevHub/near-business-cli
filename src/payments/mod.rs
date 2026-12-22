@@ -16,18 +16,6 @@ const NETWORK_NEAR_DIRECT: &str = "near";
 /// balance. Funds stay inside intents.near.
 const NETWORK_NEAR_COM: &str = "near.com";
 
-/// Destination picked at the interactive network prompt, so the recipient
-/// prompt that follows can check the address against it. interactive_clap
-/// gives input functions no access to earlier fields; the authoritative
-/// check runs in `PaymentSendContext` either way.
-static PICKED_DESTINATION: std::sync::Mutex<Option<Destination>> = std::sync::Mutex::new(None);
-
-pub(crate) fn remember_destination(destination: Destination) {
-    if let Ok(mut picked) = PICKED_DESTINATION.lock() {
-        *picked = Some(destination);
-    }
-}
-
 /// v1.signer `sign` gas, mirrors the web app's `V1_SIGNER_GAS` (15 TGas).
 const V1_SIGNER_GAS: &str = "15000000000000";
 /// ft_transfer / mt_transfer gas, mirrors the web app's `FT_TRANSFER_GAS` (150 TGas).
@@ -99,19 +87,44 @@ pub enum PaymentsCommand {
 
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
 #[interactive_clap(input_context = TreasuryContext)]
-#[interactive_clap(output_context = PaymentTokenContext)]
+#[interactive_clap(output_context = PaymentSendContext)]
 pub struct PaymentSend {
     #[interactive_clap(skip_default_input_arg)]
-    /// Token to send: a symbol (USDT), symbol@flavor (USDT@intents, USDT@ft, NEAR@near), or a contract id
-    token: String,
+    /// Amount the recipient receives with its token, e.g. '0.5 NEAR'. The token is a symbol (USDT), symbol@flavor (USDT@intents, USDT@ft, NEAR@near), or a contract id
+    amount: String,
     #[interactive_clap(named_arg)]
-    /// Specify payment details
-    details: PaymentDetails,
+    /// Network the recipient is paid on
+    to_network: PaymentToNetwork,
 }
 
 impl PaymentSend {
-    fn input_token(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_treasury_token(context, "Select token to send:", is_sendable)
+    fn input_amount(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
+        prompt_amount_of(prompt_treasury_token(
+            context,
+            "Select token to send:",
+            is_sendable,
+        )?)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PaymentSendContext {
+    context: PaymentTokenContext,
+    /// Human amount, e.g. `0.5`. Its smallest units depend on the network.
+    amount: String,
+}
+
+impl PaymentSendContext {
+    pub fn from_previous_context(
+        previous_context: TreasuryContext,
+        scope: &<PaymentSend as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        let (amount, token) = split_amount(&scope.amount)?;
+        validate_amount(amount).map_err(|e| color_eyre::eyre::eyre!(e))?;
+        Ok(Self {
+            context: PaymentTokenContext::load(previous_context, token)?,
+            amount: amount.to_string(),
+        })
     }
 }
 
@@ -184,15 +197,8 @@ impl PaymentTokenContext {
 }
 
 impl PaymentTokenContext {
-    #[tracing::instrument(name = "Loading treasury and token details ...", skip_all)]
-    pub fn from_previous_context(
-        previous_context: TreasuryContext,
-        scope: &<PaymentSend as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
-    ) -> color_eyre::eyre::Result<Self> {
-        Self::load(previous_context, &scope.token)
-    }
-
     /// Resolves the token and reads the treasury settings a proposal needs.
+    #[tracing::instrument(name = "Loading treasury and token details ...", skip_all)]
     pub(crate) fn load(
         previous_context: TreasuryContext,
         token_query: &str,
@@ -247,171 +253,258 @@ impl PaymentTokenContext {
 }
 
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
-#[interactive_clap(input_context = PaymentTokenContext)]
-#[interactive_clap(output_context = PaymentSendContext)]
-pub struct PaymentDetails {
+#[interactive_clap(input_context = PaymentSendContext)]
+#[interactive_clap(output_context = PaymentToNetworkContext)]
+pub struct PaymentToNetwork {
     #[interactive_clap(skip_default_input_arg)]
-    /// Amount the recipient should receive (e.g. 0.5, 100)
-    amount: String,
+    /// Network name, e.g. near, base or solana, or "near.com" to pay a near.com account
+    network: String,
+    #[interactive_clap(named_arg)]
+    /// Who receives the payment
+    to_recipient: PaymentToRecipient,
+}
+
+impl PaymentToNetwork {
+    fn input_network(context: &PaymentSendContext) -> color_eyre::eyre::Result<Option<String>> {
+        prompt_network(&context.context)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PaymentToNetworkContext {
+    payment: PaymentSendContext,
+    network: PaymentNetwork,
+}
+
+impl PaymentToNetworkContext {
+    pub fn from_previous_context(
+        payment: PaymentSendContext,
+        scope: &<PaymentToNetwork as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        let network = resolve_network(&payment.context, &scope.network)?;
+        Ok(Self { payment, network })
+    }
+}
+
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = PaymentToNetworkContext)]
+#[interactive_clap(output_context = PaymentToRecipientContext)]
+pub struct PaymentToRecipient {
     #[interactive_clap(skip_default_input_arg)]
-    /// Destination network: "near" (NEAR account; direct transfer, or a 1Click withdrawal for NEAR Intents balances), "near.com" (NEAR Intents), or a bridge asset id (e.g. nep141:eth.omft.near)
-    destination_network: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Recipient address on the destination network; for near.com, a NEAR account with the `nearcom:` prefix (e.g. nearcom:alice.near)
+    /// Address on the network; for near.com, a NEAR account with the `nearcom:` prefix (e.g. nearcom:alice.near)
+    address: String,
+    #[interactive_clap(named_arg)]
+    /// Comment for approvers
+    comment: PaymentComment,
+}
+
+impl PaymentToRecipient {
+    fn input_address(
+        context: &PaymentToNetworkContext,
+    ) -> color_eyre::eyre::Result<Option<String>> {
+        prompt_recipient(context.network.destination())
+    }
+}
+
+/// Asks for an address that fits the destination.
+pub(crate) fn prompt_recipient(
+    destination: Destination,
+) -> color_eyre::eyre::Result<Option<String>> {
+    let mut prompt = inquire::Text::new("Recipient address:");
+    if destination == Destination::NearCom {
+        prompt = prompt.with_help_message(
+            "near.com recipients need the 'nearcom:' prefix, e.g. nearcom:alice.near",
+        );
+    }
+    let address = prompt
+        .with_validator(move |input: &str| {
+            Ok(match validate_recipient(input, destination) {
+                Ok(_) => inquire::validator::Validation::Valid,
+                Err(msg) => inquire::validator::Validation::Invalid(msg.into()),
+            })
+        })
+        .prompt()?;
+    Ok(Some(address.trim().to_string()))
+}
+
+#[derive(Debug, Clone)]
+pub struct PaymentToRecipientContext {
+    payment: PaymentSendContext,
+    network: PaymentNetwork,
+    /// Checked against the network, without the `nearcom:` prefix.
     receiver: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Description/memo for the payment
-    description: String,
+}
+
+impl PaymentToRecipientContext {
+    pub fn from_previous_context(
+        previous_context: PaymentToNetworkContext,
+        scope: &<PaymentToRecipient as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        let PaymentToNetworkContext { payment, network } = previous_context;
+        let receiver = validate_recipient(&scope.address, network.destination())
+            .map_err(|e| color_eyre::eyre::eyre!(e))?;
+        Ok(Self {
+            payment,
+            network,
+            receiver,
+        })
+    }
+}
+
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = PaymentToRecipientContext)]
+#[interactive_clap(output_context = PaymentCommentContext)]
+pub struct PaymentComment {
+    /// Comment for approvers:
+    text: String,
     #[interactive_clap(named_arg)]
     /// Select network
     network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
 }
 
-impl PaymentDetails {
-    fn input_amount(context: &PaymentTokenContext) -> color_eyre::eyre::Result<Option<String>> {
-        let amount = inquire::Text::new(&format!(
-            "Amount of {} for the recipient to receive:",
-            context.token.symbol
-        ))
-        .with_validator(|input: &str| match validate_amount(input) {
-            Ok(()) => Ok(inquire::validator::Validation::Valid),
-            Err(msg) => Ok(inquire::validator::Validation::Invalid(msg.into())),
-        })
-        .prompt()?;
-        Ok(Some(amount.trim().to_string()))
-    }
+/// Where a payment is delivered.
+#[derive(Debug, Clone)]
+pub(crate) enum PaymentNetwork {
+    /// The recipient's near.com (NEAR Intents) balance.
+    NearCom,
+    /// A `Transfer` of a token the treasury holds on the NEAR chain itself.
+    NearDirect,
+    /// A withdrawal from NEAR Intents to a chain.
+    Chain(crate::types::BridgeNetwork),
+}
 
-    fn input_destination_network(
-        context: &PaymentTokenContext,
-    ) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_destination_network(context)
-    }
-
-    fn input_receiver(_context: &PaymentTokenContext) -> color_eyre::eyre::Result<Option<String>> {
-        let destination = PICKED_DESTINATION.lock().ok().and_then(|picked| *picked);
-        let mut prompt = inquire::Text::new("Recipient address:");
-        if destination == Some(Destination::NearCom) {
-            prompt = prompt.with_help_message(
-                "near.com recipients need the 'nearcom:' prefix, e.g. nearcom:alice.near",
-            );
+impl PaymentNetwork {
+    pub(crate) fn destination(&self) -> Destination {
+        match self {
+            Self::NearCom => Destination::NearCom,
+            Self::NearDirect => Destination::Chain(Some(Blockchain::Near)),
+            Self::Chain(network) => Destination::Chain(Blockchain::from_network(&network.name)),
         }
-        let receiver = prompt
-            .with_validator(move |input: &str| {
-                let result = match destination {
-                    Some(destination) => validate_recipient(input, destination).map(|_| ()),
-                    None if input.trim().is_empty() => {
-                        Err("Recipient address is required".to_string())
-                    }
-                    None => Ok(()),
-                };
-                Ok(match result {
-                    Ok(()) => inquire::validator::Validation::Valid,
-                    Err(msg) => inquire::validator::Validation::Invalid(msg.into()),
-                })
-            })
-            .prompt()?;
-        Ok(Some(receiver.trim().to_string()))
     }
 
-    fn input_description(
-        _context: &PaymentTokenContext,
-    ) -> color_eyre::eyre::Result<Option<String>> {
-        let desc = inquire::Text::new("Payment description:")
-            .with_default("Payment")
-            .prompt()?;
-        Ok(Some(desc))
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::NearCom => NETWORK_NEAR_COM,
+            Self::NearDirect => NETWORK_NEAR_DIRECT,
+            Self::Chain(network) => &network.name,
+        }
     }
 }
 
-pub(crate) fn prompt_destination_network(
+/// Networks the context's token can be paid on.
+fn payable_networks(
+    context: &PaymentTokenContext,
+) -> color_eyre::eyre::Result<Vec<PaymentNetwork>> {
+    let token = &context.token;
+    // Tokens on the NEAR chain itself are not part of the confidential
+    // balance, so they can only be transferred there.
+    if token.residency != TokenResidency::Intents {
+        return Ok(vec![PaymentNetwork::NearDirect]);
+    }
+    let bridge = ApiClient::new(&context.business_config).get_swap_tokens()?;
+    let mut networks = vec![PaymentNetwork::NearCom];
+    if let Some(asset) = find_bridge_asset(&bridge.assets, &resolve_origin_asset(token)?) {
+        networks.extend(
+            asset
+                .networks
+                .iter()
+                .filter(|network| !network.holding_only)
+                .cloned()
+                .map(PaymentNetwork::Chain),
+        );
+    }
+    Ok(networks)
+}
+
+/// `bnb smart chain` → `bnb-smart-chain`
+fn network_option(network: &PaymentNetwork) -> String {
+    match network {
+        PaymentNetwork::Chain(network) => crate::catalog::network_slug(network),
+        other => other.name().to_string(),
+    }
+}
+
+pub(crate) fn prompt_network(
     context: &PaymentTokenContext,
 ) -> color_eyre::eyre::Result<Option<String>> {
-    let token = &context.token;
-    let is_near_chain_token = matches!(token.residency, TokenResidency::Near)
-        || matches!(token.residency, TokenResidency::Ft);
-    let is_intents_token = matches!(token.residency, TokenResidency::Intents);
-
-    let mut ids: Vec<String> = Vec::new();
-    let mut labels: Vec<String> = Vec::new();
-    let mut destinations: Vec<Destination> = Vec::new();
-
-    if is_near_chain_token {
-        ids.push(NETWORK_NEAR_DIRECT.to_string());
-        labels.push("NEAR (direct transfer on the NEAR chain)".to_string());
-        destinations.push(Destination::Chain(Some(Blockchain::Near)));
+    let mut options: Vec<String> = payable_networks(context)?
+        .iter()
+        .map(network_option)
+        .collect();
+    if options.len() == 1 {
+        return Ok(options.pop());
     }
-    if is_intents_token || !context.is_confidential {
-        ids.push(NETWORK_NEAR_COM.to_string());
-        labels.push("near.com (recipient's NEAR Intents balance)".to_string());
-        destinations.push(Destination::NearCom);
-    }
+    Ok(Some(
+        inquire::Select::new("Pay on network:", options).prompt()?,
+    ))
+}
 
-    // Cross-chain destinations come from the 1Click bridge catalog: the
-    // entry whose networks include this token's origin asset id.
-    if let (true, Ok(origin_asset)) = (
-        is_intents_token || !context.is_confidential,
-        resolve_origin_asset(token),
-    ) {
-        let api = ApiClient::new(&context.business_config);
-        match api.get_swap_tokens() {
-            Ok(bridge) => {
-                if let Some(asset) = find_bridge_asset(&bridge.assets, &origin_asset) {
-                    tracing::info!(
-                        target: "near_teach_me",
-                        parent: &tracing::Span::none(),
-                        "Bridge asset '{}' matched origin {} with {} destination networks",
-                        asset.name,
-                        origin_asset,
-                        asset.networks.len()
-                    );
-                    for (id, label) in
-                        bridge_destination_options(asset, &origin_asset, is_near_chain_token)
-                    {
-                        let chain = asset
-                            .networks
-                            .iter()
-                            .find(|n| n.id == id)
-                            .and_then(|n| Blockchain::from_network(&n.name));
-                        ids.push(id);
-                        labels.push(label);
-                        destinations.push(Destination::Chain(chain));
-                    }
-                } else {
-                    tracing::info!(
-                        "{}",
-                        format!(
-                            "No bridge networks found for {} — only NEAR destinations available.",
-                            token.symbol
-                        )
-                        .dimmed()
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!("Failed to fetch bridge networks: {e}");
-            }
-        }
-    }
+/// Finds a network by name, chain id or token id.
+pub(crate) fn resolve_network(
+    context: &PaymentTokenContext,
+    query: &str,
+) -> color_eyre::eyre::Result<PaymentNetwork> {
+    let networks = payable_networks(context)?;
+    let options = networks
+        .iter()
+        .map(network_option)
+        .collect::<Vec<_>>()
+        .join(", ");
+    networks
+        .into_iter()
+        .find(|network| match network {
+            PaymentNetwork::Chain(network) => crate::catalog::network_matches(network, query),
+            other => other.name().eq_ignore_ascii_case(query.trim()),
+        })
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "{} can't be paid on '{query}'. Available: {options}",
+                context.token.symbol
+            )
+        })
+}
 
-    if ids.is_empty() {
-        return Err(color_eyre::eyre::eyre!(
-            "No destination networks available for token {}",
-            token.symbol
-        ));
-    }
-    if ids.len() == 1 {
-        remember_destination(destinations[0]);
-        return Ok(Some(ids.remove(0)));
-    }
+/// Splits `10 NEAR` into the number and the token. The token is required: a
+/// bare number doesn't say what it counts.
+pub(crate) fn split_amount(input: &str) -> color_eyre::eyre::Result<(&str, &str)> {
+    input
+        .trim()
+        .split_once(char::is_whitespace)
+        .map(|(amount, token)| (amount, token.trim()))
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "'{input}' needs an amount and its token, for example '10 NEAR'"
+            )
+        })
+}
 
-    let selection = inquire::Select::new("Select destination network:", labels.clone()).prompt()?;
-    let index = labels.iter().position(|l| l == &selection).unwrap();
-    remember_destination(destinations[index]);
-    Ok(Some(ids.swap_remove(index)))
+/// Asks how much of the picked token; returns `<amount> <token>`.
+pub(crate) fn prompt_amount_of(token: Option<String>) -> color_eyre::eyre::Result<Option<String>> {
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let amount = prompt_positive_number(&format!("Amount of {token}:"), None)?;
+    Ok(amount.map(|amount| format!("{amount} {token}")))
+}
+
+pub(crate) fn prompt_positive_number(
+    message: &str,
+    default: Option<&str>,
+) -> color_eyre::eyre::Result<Option<String>> {
+    let mut prompt = inquire::Text::new(message).with_validator(|input: &str| {
+        Ok(match validate_amount(input) {
+            Ok(()) => inquire::validator::Validation::Valid,
+            Err(msg) => inquire::validator::Validation::Invalid(msg.into()),
+        })
+    });
+    if let Some(default) = default {
+        prompt = prompt.with_default(default);
+    }
+    Ok(Some(prompt.prompt()?.trim().to_string()))
 }
 
 #[derive(Debug, Clone)]
-pub struct PaymentSendContext {
+pub struct PaymentCommentContext {
     global_context: near_cli_rs::GlobalContext,
     signer_id: near_primitives::types::AccountId,
     business_config: crate::config::NearBusinessConfig,
@@ -421,33 +514,27 @@ pub struct PaymentSendContext {
     deposit: u128,
 }
 
-impl PaymentSendContext {
+impl PaymentCommentContext {
     #[tracing::instrument(name = "Building payment proposal ...", skip_all)]
     pub fn from_previous_context(
-        previous_context: PaymentTokenContext,
-        scope: &<PaymentDetails as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+        previous_context: PaymentToRecipientContext,
+        scope: &<PaymentComment as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
+        let PaymentToRecipientContext {
+            payment:
+                PaymentSendContext {
+                    context: previous_context,
+                    amount,
+                },
+            network,
+            receiver,
+        } = previous_context;
         let treasury_id = &previous_context.treasury_id;
         let token = &previous_context.token;
         let is_confidential = previous_context.is_confidential;
         let api = ApiClient::new(&previous_context.business_config);
 
         let deposit = previous_context.proposal_bond();
-
-        // Intents tokens can't use the direct Transfer kind; "near" means the
-        // 1Click withdrawal to the NEAR chain (the token's own asset id).
-        let intents_near_withdrawal = if matches!(token.residency, TokenResidency::Intents)
-            && scope.destination_network.trim() == NETWORK_NEAR_DIRECT
-        {
-            Some(resolve_origin_asset(token)?)
-        } else {
-            None
-        };
-        let destination_network = intents_near_withdrawal
-            .as_deref()
-            .unwrap_or_else(|| scope.destination_network.trim());
-        let is_direct = destination_network == NETWORK_NEAR_DIRECT;
-        let is_near_com = destination_network.is_empty() || destination_network == NETWORK_NEAR_COM;
 
         tracing::info!(
             "Creating {} payment proposal: {} {} to {} (network: {})",
@@ -456,31 +543,16 @@ impl PaymentSendContext {
             } else {
                 "public".to_string()
             },
-            scope.amount.cyan(),
+            amount.cyan(),
             token.symbol.cyan(),
-            scope.receiver.cyan(),
-            if is_direct {
-                "NEAR direct"
-            } else {
-                destination_network
-            }
-            .cyan(),
+            receiver.cyan(),
+            network.name().cyan(),
         );
 
-        let (description, kind) = if is_direct {
+        let (description, kind) = if matches!(network, PaymentNetwork::NearDirect) {
             // Direct on-chain transfer: the DAO's built-in Transfer kind moves
             // funds straight to a NEAR account, no 1Click involved.
-            if matches!(token.residency, TokenResidency::Intents) {
-                return Err(color_eyre::eyre::eyre!(
-                    "Token {} lives on NEAR Intents — direct NEAR transfer is not possible. \
-                     Pick near.com or a bridge network instead.",
-                    token.symbol
-                ));
-            }
-            let receiver =
-                validate_recipient(&scope.receiver, Destination::Chain(Some(Blockchain::Near)))
-                    .map_err(|e| color_eyre::eyre::eyre!(e))?;
-            let raw_amount = normalize_amount(&scope.amount, &token.symbol, token.decimals)?;
+            let raw_amount = normalize_amount(&amount, &token.symbol, token.decimals)?;
             let token_id = resolve_token_id(token)?;
             tracing::info!(
                 target: "near_teach_me",
@@ -498,15 +570,20 @@ impl PaymentSendContext {
                     "msg": serde_json::Value::Null,
                 }
             });
-            (
-                encode_to_markdown(&[("notes", scope.description.as_str())]),
-                kind,
-            )
+            (encode_to_markdown(&[("notes", scope.text.as_str())]), kind)
         } else {
             // 1Click intents route (near.com or cross-chain).
             let origin_asset = resolve_origin_asset(token)?;
-            let (destination_asset, recipient_type, amount_decimals, destination) = if is_near_com {
-                (
+            let (destination_asset, recipient_type, amount_decimals) = match &network {
+                // The destination network id doubles as the destination asset;
+                // amounts are scaled with the destination-side decimals (they
+                // can differ, e.g. 18 vs 24).
+                PaymentNetwork::Chain(network) => (
+                    network.routing_id().to_string(),
+                    "DESTINATION_CHAIN",
+                    network.decimals,
+                ),
+                PaymentNetwork::NearCom | PaymentNetwork::NearDirect => (
                     origin_asset.clone(),
                     if is_confidential {
                         "CONFIDENTIAL_INTENTS"
@@ -514,28 +591,8 @@ impl PaymentSendContext {
                         "INTENTS"
                     },
                     token.decimals,
-                    Destination::NearCom,
-                )
-            } else {
-                // Cross-chain: the destination network id doubles as the
-                // destination asset; amounts are scaled with the
-                // destination-side decimals (they can differ, e.g. 18 vs 24).
-                let bridge = api.get_swap_tokens()?;
-                let network = find_destination_network(
-                    &bridge.assets,
-                    token,
-                    &origin_asset,
-                    destination_network,
-                )?;
-                (
-                    network.routing_id().to_string(),
-                    "DESTINATION_CHAIN",
-                    network.decimals,
-                    Destination::Chain(Blockchain::from_network(&network.name)),
-                )
+                ),
             };
-            let receiver = validate_recipient(&scope.receiver, destination)
-                .map_err(|e| color_eyre::eyre::eyre!(e))?;
 
             let deposit_type = if is_confidential {
                 "CONFIDENTIAL_INTENTS"
@@ -545,7 +602,7 @@ impl PaymentSendContext {
                 "ORIGIN_CHAIN"
             };
 
-            let raw_amount = normalize_amount(&scope.amount, &token.symbol, amount_decimals)?;
+            let raw_amount = normalize_amount(&amount, &token.symbol, amount_decimals)?;
 
             tracing::info!(
                 target: "near_teach_me",
@@ -574,15 +631,15 @@ impl PaymentSendContext {
             )?;
 
             if is_confidential {
-                build_confidential_proposal(&api, treasury_id, &quote, &scope.description)?
+                build_confidential_proposal(&api, treasury_id, &quote, &scope.text)?
             } else {
                 build_public_intents_proposal(
                     token,
                     &origin_asset,
                     &quote,
                     &receiver,
-                    destination_network,
-                    &scope.description,
+                    network.name(),
+                    &scope.text,
                 )?
             }
         };
@@ -599,8 +656,8 @@ impl PaymentSendContext {
     }
 }
 
-impl From<PaymentSendContext> for near_cli_rs::commands::ActionContext {
-    fn from(item: PaymentSendContext) -> Self {
+impl From<PaymentCommentContext> for near_cli_rs::commands::ActionContext {
+    fn from(item: PaymentCommentContext) -> Self {
         let body = (item.description, item.kind);
         crate::proposal::ProposalRequest {
             global_context: item.global_context,
@@ -849,38 +906,6 @@ fn normalize_near_asset_id(value: &str) -> String {
         .unwrap_or(normalized)
 }
 
-/// Destination options from a bridge catalog entry, as (network id, label).
-///
-/// The entry for the token's own asset is the NEAR chain itself. It is left
-/// out when the direct-transfer option already covers it (NEAR-chain tokens),
-/// and kept for NEAR Intents tokens (every confidential balance), which reach
-/// a NEAR account only through a 1Click withdrawal.
-pub(crate) fn bridge_destination_options(
-    asset: &crate::types::BridgeAsset,
-    origin_asset: &str,
-    has_direct_near_option: bool,
-) -> Vec<(String, String)> {
-    let origin = normalize_near_asset_id(origin_asset);
-    asset
-        .networks
-        .iter()
-        .filter_map(|network| {
-            if normalize_near_asset_id(&network.id) != origin {
-                let label = format!("{} — {} ({})", network.name, network.symbol, network.id);
-                return Some((network.id.clone(), label));
-            }
-            if has_direct_near_option {
-                return None;
-            }
-            let label = format!(
-                "NEAR — {} to a NEAR account ({})",
-                network.symbol, network.id
-            );
-            Some((network.id.clone(), label))
-        })
-        .collect()
-}
-
 pub(crate) fn find_bridge_asset<'a>(
     assets: &'a [crate::types::BridgeAsset],
     origin_asset: &str,
@@ -892,25 +917,6 @@ pub(crate) fn find_bridge_asset<'a>(
             .iter()
             .any(|n| normalize_near_asset_id(&n.id) == needle)
     })
-}
-
-/// The catalog row a payment of `token` is delivered through.
-pub(crate) fn find_destination_network<'a>(
-    assets: &'a [crate::types::BridgeAsset],
-    token: &SimplifiedToken,
-    origin_asset: &str,
-    destination_network: &str,
-) -> color_eyre::eyre::Result<&'a crate::types::BridgeNetwork> {
-    find_bridge_asset(assets, origin_asset)
-        .and_then(|asset| asset.networks.iter().find(|n| n.id == destination_network))
-        .ok_or_else(|| {
-            color_eyre::eyre::eyre!(
-                "Destination network '{}' is not available for {} (origin {})",
-                destination_network,
-                token.symbol,
-                origin_asset
-            )
-        })
 }
 
 /// Validate a human-entered amount: a plain positive decimal number,
@@ -1343,65 +1349,6 @@ fn json_to_base64(value: &serde_json::Value) -> color_eyre::eyre::Result<String>
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    fn near_bridge_asset() -> crate::types::BridgeAsset {
-        let network = |id: &str, name: &str, decimals| crate::types::BridgeNetwork {
-            id: id.to_string(),
-            name: name.to_string(),
-            symbol: "NEAR".to_string(),
-            decimals,
-            chain_id: String::new(),
-            balance_asset_id: None,
-            quote_asset_id: None,
-            holding_only: false,
-            min_deposit_amount: None,
-            min_withdrawal_amount: None,
-        };
-        crate::types::BridgeAsset {
-            id: "near".to_string(),
-            asset_name: Some("NEAR".to_string()),
-            name: "NEAR Protocol".to_string(),
-            networks: vec![
-                network("nep141:wrap.near", "near", 24),
-                network(
-                    "nep245:v2_1.omni.hot.tg:56_SZzgw3HSudhZcTwPWUTi2RJB19t",
-                    "bnb smart chain",
-                    18,
-                ),
-            ],
-        }
-    }
-
-    #[test]
-    fn intents_near_can_be_sent_to_the_near_chain() {
-        // Confidential NEAR lives on Intents: the NEAR chain must stay a destination.
-        let ids: Vec<String> =
-            bridge_destination_options(&near_bridge_asset(), "nep141:wrap.near", false)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-        assert_eq!(
-            ids,
-            [
-                "nep141:wrap.near",
-                "nep245:v2_1.omni.hot.tg:56_SZzgw3HSudhZcTwPWUTi2RJB19t"
-            ]
-        );
-    }
-
-    #[test]
-    fn near_chain_token_skips_the_duplicate_near_destination() {
-        // NEAR-chain tokens already get the direct-transfer option.
-        let ids: Vec<String> =
-            bridge_destination_options(&near_bridge_asset(), "nep141:wrap.near", true)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-        assert_eq!(
-            ids,
-            ["nep245:v2_1.omni.hot.tg:56_SZzgw3HSudhZcTwPWUTi2RJB19t"]
-        );
-    }
 
     pub(crate) fn token(
         symbol: &str,

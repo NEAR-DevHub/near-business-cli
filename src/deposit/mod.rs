@@ -19,8 +19,8 @@ pub struct Deposit {
     /// Token to deposit: a symbol (e.g. USDC) or an asset id
     token: String,
     #[interactive_clap(named_arg)]
-    /// Specify the network the deposit is sent on
-    network: DepositNetwork,
+    /// Network the deposit is sent from
+    from_network: DepositNetwork,
 }
 
 impl Deposit {

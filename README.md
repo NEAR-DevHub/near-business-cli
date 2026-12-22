@@ -73,13 +73,20 @@ near-business requests <treasury> view <request-id>
 ### Get a deposit address
 
 ```sh
-near-business deposit <treasury> <token> network <network>
+near-business deposit <treasury> <token> from-network <network>
 ```
 
 - `<token>`: a symbol, e.g. `USDC`.
 - `<network>`: the network the deposit is sent on, e.g. `base`, `solana`, `near` or `bnb-smart-chain`. Use `near.com` for a deposit from another near.com account.
 
 The CLI prints the address, plus the memo and the minimum amount when there is one. If it prints a memo, the deposit must include it.
+
+### Manage the address book
+
+```sh
+near-business address-book <treasury> add 'Alice' on-network ethereum with-address 0x...
+near-business address-book <treasury> remove <entry-id>   # the ID column of `list`
+```
 
 ### Create and vote on requests
 
@@ -94,22 +101,21 @@ The CLI builds the DAO proposal itself and Near Business relays it and pays the 
 Pay someone:
 
 ```sh
-near-business payments <treasury> send <token> details <amount> <destination-network> <recipient> '<description>' \
+near-business payments <treasury> send '<amount> <token>' to-network <network> to-recipient <address> comment '<comment>' \
   network-config mainnet sign-with-access-key-file <key-file> send
 ```
 
-- `<token>`: a symbol from `near-business assets <treasury>`, e.g. `NEAR` or `USDC`. If the treasury holds the same symbol in several forms, add the form: `NEAR@near`, `USDT@intents`, `USDT@ft`. A token contract id also works.
-- `<amount>`: what the recipient receives, in whole tokens (`0.1`, `250`).
-- `<destination-network>` and `<recipient>`:
+- `'<amount> <token>'`: what the recipient receives, in whole tokens, e.g. `'0.1 NEAR'` or `'250 USDC'`. The token is a symbol from `near-business assets <treasury>`. If the treasury holds the same symbol in several forms, add the form: `'1 NEAR@near'`, `'5 USDT@intents'`, `'5 USDT@ft'`. A token contract id also works.
+- `to-network` and `to-recipient`:
   - `near.com`: the recipient's NEAR Intents (near.com) balance. Write the recipient as `nearcom:<account>`, e.g. `nearcom:alice.near`.
   - `near`: a NEAR account, e.g. `alice.near`.
-  - another chain: its bridge asset id, e.g. `nep141:eth.omft.near`, with an address on that chain.
-- `<description>`: a short memo shown to approvers.
+  - another chain by name, e.g. `base` or `solana`, with an address on that chain.
+- `comment`: a short memo shown to approvers.
 
 Example, 0.1 NEAR to `frol.near`'s near.com balance:
 
 ```sh
-near-business payments acme.sputnik-dao.near send NEAR details 0.1 near.com nearcom:frol.near 'Test payment' \
+near-business payments acme.sputnik-dao.near send '0.1 NEAR' to-network near.com to-recipient nearcom:frol.near comment 'Test payment' \
   network-config mainnet sign-with-access-key-file ~/.near-credentials/implicit/<account-id>.json send
 ```
 
@@ -175,6 +181,10 @@ Vote:
 near-business requests <treasury> approve <request-id> network-config mainnet sign-with-access-key-file <key-file> send
 near-business requests <treasury> reject <request-id> network-config mainnet sign-with-access-key-file <key-file> send
 ```
+
+### Commands from version 0.2.5 and older
+
+`payments <treasury> send <token> details <amount> …` and `address-book <treasury> add <name> <address> <network>` still work. They print a warning with the current form; switch to it.
 
 ### Troubleshooting
 

@@ -28,7 +28,7 @@ Rules for every new command:
 
 Before opening a PR, read the printed "Your console command: …" line on its own. If any value needs explaining, rename or label it.
 
-`payments send` predates these rules and existing scripts use it. Don't copy its form, and don't change it without a migration plan.
+When you change a command that was already released, keep its old form working: translate it in `src/legacy.rs`, which prints a warning with the current form.
 
 ## Checks
 

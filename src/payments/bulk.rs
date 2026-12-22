@@ -7,16 +7,13 @@
 
 use std::sync::Arc;
 
-use super::{NETWORK_NEAR_COM, NETWORK_NEAR_DIRECT, PaymentTokenContext};
+use super::{NETWORK_NEAR_DIRECT, PaymentNetwork, PaymentTokenContext};
 use crate::amounts::{Decimal, format_units, pow10};
 use crate::api::ApiClient;
-use crate::catalog;
 use crate::config::TreasuryContext;
 use crate::proposal::ProposalRequest;
-use crate::recipient::{Blockchain, Destination, validate_recipient};
-use crate::types::{
-    BridgeAsset, BridgeNetwork, BulkLegQuote, BulkPrepareResponse, SimplifiedToken, TokenResidency,
-};
+use crate::recipient::{Destination, validate_recipient};
+use crate::types::{BulkLegQuote, BulkPrepareResponse, SimplifiedToken, TokenResidency};
 use colored::Colorize;
 use num_bigint::BigUint;
 
@@ -127,25 +124,8 @@ pub struct BulkToNetwork {
 
 impl BulkToNetwork {
     fn input_network(context: &BulkFromCsvContext) -> color_eyre::eyre::Result<Option<String>> {
-        let token = &context.context.token;
-        let bridge = ApiClient::new(&context.context.business_config).get_swap_tokens()?;
-        let mut options = vec![NETWORK_NEAR_COM.to_string()];
-        options.extend(
-            payable_networks(&bridge.assets, &super::resolve_origin_asset(token)?)
-                .into_iter()
-                .map(catalog::network_slug),
-        );
-        Ok(Some(
-            inquire::Select::new("Pay the recipients on:", options).prompt()?,
-        ))
+        super::prompt_network(&context.context)
     }
-}
-
-/// Networks the token can be delivered on.
-fn payable_networks<'a>(assets: &'a [BridgeAsset], origin_asset: &str) -> Vec<&'a BridgeNetwork> {
-    super::find_bridge_asset(assets, origin_asset)
-        .map(|asset| asset.networks.iter().filter(|n| !n.holding_only).collect())
-        .unwrap_or_default()
 }
 
 /// A quoted bulk payment, ready to be proposed.
@@ -167,40 +147,19 @@ impl BulkToNetworkContext {
         let api = ApiClient::new(&context.business_config);
 
         let origin_asset = super::resolve_origin_asset(token)?;
-        let requested = scope.network.trim();
-        let to_near_com = requested.eq_ignore_ascii_case(NETWORK_NEAR_COM);
+        let destination = super::resolve_network(&context, &scope.network)?;
         // `None` for near.com.
-        let network = if to_near_com {
-            None
-        } else {
-            let bridge = api.get_swap_tokens()?;
-            let networks = payable_networks(&bridge.assets, &origin_asset);
-            let network = networks
-                .iter()
-                .find(|n| catalog::network_matches(n, requested))
-                .ok_or_else(|| {
-                    color_eyre::eyre::eyre!(
-                        "{} can't be paid on '{requested}'. Available: {NETWORK_NEAR_COM}, {}",
-                        token.symbol,
-                        networks
-                            .iter()
-                            .map(|n| catalog::network_slug(n))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                })?;
-            Some((*network).clone())
-        };
-        let destination = match &network {
-            None => Destination::NearCom,
-            Some(network) => Destination::Chain(Blockchain::from_network(&network.name)),
+        let network = match &destination {
+            PaymentNetwork::Chain(network) => Some(network),
+            PaymentNetwork::NearCom | PaymentNetwork::NearDirect => None,
         };
 
-        let payments = parse_payments(&csv, token, destination).map_err(|errors| {
-            color_eyre::eyre::eyre!("Nothing was sent. Fix {}:\n{}", path, errors.join("\n"))
-        })?;
+        let payments =
+            parse_payments(&csv, token, destination.destination()).map_err(|errors| {
+                color_eyre::eyre::eyre!("Nothing was sent. Fix {}:\n{}", path, errors.join("\n"))
+            })?;
 
-        let mut fee_pad = match &network {
+        let mut fee_pad = match network {
             Some(network) if !network.name.eq_ignore_ascii_case(NETWORK_NEAR_DIRECT) => {
                 estimate_network_fee(
                     &api,
@@ -221,8 +180,8 @@ impl BulkToNetworkContext {
             let prepared = api.prepare_bulk_payment(&serde_json::json!({
                 "daoId": treasury_id,
                 "originAsset": origin_asset,
-                "toNearCom": to_near_com,
-                "destinationAsset": network.as_ref().map(|n| n.routing_id()),
+                "toNearCom": network.is_none(),
+                "destinationAsset": network.map(|n| n.routing_id()),
                 "decimals": token.decimals,
                 "payments": payments
                     .iter()
@@ -270,10 +229,7 @@ impl BulkToNetworkContext {
         tracing::info!(
             "Bulk payment to {} recipients on {}",
             payments.len().to_string().cyan(),
-            network
-                .as_ref()
-                .map_or(NETWORK_NEAR_COM, |n| n.name.as_str())
-                .cyan()
+            destination.name().cyan()
         );
         for payment in &payments {
             tracing::info!(
@@ -730,6 +686,7 @@ impl EnableBulkContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipient::Blockchain;
 
     fn usdc() -> SimplifiedToken {
         crate::payments::tests::token("USDC", TokenResidency::Intents, Some("nep141:usdc.near"))
