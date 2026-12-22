@@ -32,13 +32,35 @@ When you change a command that was already released, keep its old form working: 
 
 ## JSON field names
 
-A wrong field name is often ignored silently instead of rejected, so check names against the receiver's definition, not by convention:
+The CLI talks to several systems, and each has its own naming convention. They also mix inside one payload. Don't "fix" a name to match its neighbours: a wrong name is often ignored silently instead of rejected.
 
-- **Backend API** (`nt-be` in NEAR-DevHub/near-business): `camelCase`, in requests, queries and responses. The Rust fields are `snake_case`, but the structs carry `#[serde(rename_all = "camelCase")]`, so `header_payload_hash` is sent as `headerPayloadHash`.
-- **Exceptions in the backend API**, which are `snake_case`: the `/proposals` query (`page_size`), proposals themselves (`vote_counts`, `submission_time`), the treasury policy (`proposal_bond`), and relay error bodies (`funds_state`, `tx_hash`).
-- **Smart contract arguments** (`add_proposal`, `act_proposal`, `v1.signer`, token transfers): `snake_case`, e.g. `receiver_id`, `domain_id`. Proposal kinds are `PascalCase`, e.g. `FunctionCall`.
+| Where | Convention | Examples |
+|---|---|---|
+| Backend API (`nt-be`): requests, queries, responses | `camelCase` | `daoId`, `headerPayloadHash`, `mpcDomainId` |
+| `/proposals` query, and proposals in responses | `snake_case` | `page_size`, `vote_counts`, `submission_time` |
+| Treasury policy (passed through from the contract) | `snake_case` | `proposal_bond`, `vote_policy` |
+| Relay error object | `snake_case` | `funds_state`, `tx_hash` |
+| 1Click quotes (passed through by the backend) | `camelCase` | `amountIn`, `depositAddress` |
+| Contract arguments: DAO, `v1.signer`, tokens | `snake_case` | `receiver_id`, `domain_id`, `payload_v2` |
+| Proposal kinds, and other Rust enums in contracts | `PascalCase` | `FunctionCall`, `VoteApprove`, `Eddsa` |
+| Sign-in authorization (NEP-641) | `snake_case` | `chain_id`, `access_key` |
 
-Fields the backend declares as `Option` can be `null`: make them `Option` here too.
+Values follow their own rules too: `EXACT_INPUT` and `CONFIDENTIAL_INTENTS` (1Click), `InProgress` (proposal status), `awaiting_approval` (bulk payment activation), `swap_transfer` (intent type).
+
+Payloads that mix conventions:
+
+- **Relay request**: the body is `camelCase` (`treasuryId`, `signedDelegateAction`), but the signed action inside it holds `snake_case` contract arguments (`proposal`, `receiver_id`).
+- **Relay reply**: the body is `camelCase` (`submissionId`, `proposalIds`), but its `error` is `snake_case` (`funds_state`).
+- **Login**: the body is `camelCase` (`accountId`), but `authorization` is a JSON string in `snake_case`.
+- **Bulk payment activation**: a `camelCase` reply (`payloadHash`) wraps a ready-made `proposal` in contract naming.
+
+To check a name, read the receiver's definition. The backend is in [NEAR-DevHub/near-business](https://github.com/NEAR-DevHub/near-business) under `nt-be/src`:
+
+1. Find the handler for the path in `routes/mod.rs`, then its request, query and response structs.
+2. Look for `#[serde(rename_all = "camelCase")]` on the struct. With it, `header_payload_hash` is sent as `headerPayloadHash`; without it, the Rust name is the JSON name. Each nested struct has its own attribute.
+3. A field declared `Option` can be `null` or missing: make it `Option` here too. One value that doesn't parse fails the whole response, e.g. a token without a price hid every asset.
+
+When you add or change a payload, add a test with the JSON written out as the backend sends or expects it, not built from the CLI's own structs.
 
 ## Checks
 
