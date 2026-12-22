@@ -1369,7 +1369,7 @@ pub(crate) mod tests {
                 locked: "0".to_string(),
             },
             decimals: 6,
-            price: "0".to_string(),
+            price: None,
             name: symbol.to_string(),
             icon: None,
             chain_icons: None,

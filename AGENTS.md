@@ -30,6 +30,16 @@ Before opening a PR, read the printed "Your console command: …" line on its ow
 
 When you change a command that was already released, keep its old form working: translate it in `src/legacy.rs`, which prints a warning with the current form.
 
+## JSON field names
+
+A wrong field name is often ignored silently instead of rejected, so check names against the receiver's definition, not by convention:
+
+- **Backend API** (`nt-be` in NEAR-DevHub/near-business): `camelCase`, in requests, queries and responses. The Rust fields are `snake_case`, but the structs carry `#[serde(rename_all = "camelCase")]`, so `header_payload_hash` is sent as `headerPayloadHash`.
+- **Exceptions in the backend API**, which are `snake_case`: the `/proposals` query (`page_size`), proposals themselves (`vote_counts`, `submission_time`), the treasury policy (`proposal_bond`), and relay error bodies (`funds_state`, `tx_hash`).
+- **Smart contract arguments** (`add_proposal`, `act_proposal`, `v1.signer`, token transfers): `snake_case`, e.g. `receiver_id`, `domain_id`. Proposal kinds are `PascalCase`, e.g. `FunctionCall`.
+
+Fields the backend declares as `Option` can be `null`: make them `Option` here too.
+
 ## Checks
 
 CI runs these:

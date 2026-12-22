@@ -117,7 +117,7 @@ impl RequestsListContext {
             Some(scope.status.as_str())
         };
 
-        let result = api.list_proposals(treasury_id, status_filter, Some(1), Some(25))?;
+        let result = api.list_proposals(treasury_id, status_filter)?;
 
         if result.proposals.is_empty() {
             tracing::info!("{}", "No proposals found.".dimmed());
@@ -126,15 +126,9 @@ impl RequestsListContext {
 
         tracing::info!(
             "{}",
-            format!(
-                "Proposals for {} (page {}/{}, total {})",
-                treasury_id,
-                result.page,
-                (result.total + result.page_size - 1) / result.page_size.max(1),
-                result.total,
-            )
-            .cyan()
-            .bold()
+            format!("{} proposals for {}", result.total, treasury_id)
+                .cyan()
+                .bold()
         );
 
         print_proposals_table(&result.proposals);
@@ -254,7 +248,7 @@ impl RequestsPendingContext {
     ) -> color_eyre::eyre::Result<Self> {
         let treasury_id = &previous_context.treasury_id;
         let api = ApiClient::new(&previous_context.config);
-        let result = api.list_proposals(treasury_id, Some("InProgress"), Some(1), Some(50))?;
+        let result = api.list_proposals(treasury_id, Some("InProgress"))?;
 
         if result.proposals.is_empty() {
             tracing::info!("{}", "No pending proposals.".green());
@@ -532,7 +526,7 @@ fn input_pending_proposal_id(
     action: &str,
 ) -> color_eyre::eyre::Result<Option<u64>> {
     let api = ApiClient::new(&context.config);
-    let result = api.list_proposals(&context.treasury_id, Some("InProgress"), Some(1), Some(50))?;
+    let result = api.list_proposals(&context.treasury_id, Some("InProgress"))?;
 
     if result.proposals.is_empty() {
         return Err(color_eyre::eyre::eyre!(

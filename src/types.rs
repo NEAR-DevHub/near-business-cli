@@ -72,7 +72,8 @@ pub struct SimplifiedToken {
     pub symbol: String,
     pub balance: Balance,
     pub decimals: u8,
-    pub price: String,
+    /// USD price of one token. Missing when unknown.
+    pub price: Option<String>,
     pub name: String,
     pub icon: Option<String>,
     #[serde(default)]
@@ -119,8 +120,6 @@ pub struct StakingBalance {
 #[serde(rename_all = "camelCase")]
 pub struct LockupBalance {
     pub total: String,
-    pub locked: String,
-    pub liquid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,8 +183,6 @@ impl std::fmt::Display for Vote {
 pub struct PaginatedProposals {
     pub proposals: Vec<Proposal>,
     pub total: usize,
-    pub page: usize,
-    pub page_size: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,4 +357,44 @@ pub struct BalanceChange {
     pub swap: Option<serde_json::Value>,
     pub action_kind: Option<String>,
     pub method_name: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows as the backend's `SimplifiedToken` serializes them. One row that
+    /// doesn't parse would hide every asset and block payments.
+    #[test]
+    fn reads_assets_without_a_price_and_lockups() {
+        let token = |id: &str, residency: &str, price: serde_json::Value, balance| {
+            serde_json::json!({
+                "id": id, "contractId": null, "lockupInstanceId": null, "ftLockupSchedule": null,
+                "residency": residency, "network": "near", "chainName": "NEAR", "symbol": "NEAR",
+                "balance": balance, "decimals": 24, "price": price, "name": "NEAR",
+                "icon": null, "chainIcons": null,
+            })
+        };
+        let assets: Vec<SimplifiedToken> = serde_json::from_value(serde_json::json!([
+            token("a", "Intents", serde_json::Value::Null, serde_json::json!({
+                "Standard": { "total": "5", "locked": "0" }
+            })),
+            token("b", "Lockup", serde_json::json!("2.1"), serde_json::json!({
+                "Vested": {
+                    "total": "7", "storageLocked": "1", "totalAllocated": "7", "unvested": "0",
+                    "staked": "0", "unstakedBalance": "0", "canWithdraw": false, "stakingPoolId": null
+                }
+            })),
+            token("c", "Staked", serde_json::json!("2.1"), serde_json::json!({
+                "Staked": { "stakedBalance": "3", "unstakedBalance": "0", "canWithdraw": false, "pools": [] }
+            })),
+        ]))
+        .unwrap();
+        assert_eq!(assets[0].price, None);
+        assert_eq!(assets[1].price.as_deref(), Some("2.1"));
+        assert!(matches!(&assets[1].balance, Balance::Vested(lockup) if lockup.total == "7"));
+        assert!(
+            matches!(&assets[2].balance, Balance::Staked(staking) if staking.staked_balance == "3")
+        );
+    }
 }

@@ -54,10 +54,9 @@ impl AssetsContext {
                 token.name,
                 token.symbol,
                 balance_str,
-                if token.price == "0" {
-                    "-".to_string()
-                } else {
-                    format!("${}", token.price)
+                match token.price.as_deref() {
+                    None | Some("0") => "-".to_string(),
+                    Some(price) => format!("${price}"),
                 },
                 token.residency.to_string(),
             ]);

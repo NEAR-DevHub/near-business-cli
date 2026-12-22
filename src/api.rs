@@ -208,23 +208,13 @@ impl ApiClient {
         resp.json().wrap_err("Failed to parse assets response")
     }
 
+    /// Every matching proposal. The endpoint can also page (`page` from 0 and
+    /// `page_size`, in snake_case), oldest first unless sorted.
     #[tracing::instrument(name = "Listing proposals ...", skip_all)]
-    pub fn list_proposals(
-        &self,
-        dao_id: &str,
-        status: Option<&str>,
-        page: Option<usize>,
-        page_size: Option<usize>,
-    ) -> Result<PaginatedProposals> {
+    pub fn list_proposals(&self, dao_id: &str, status: Option<&str>) -> Result<PaginatedProposals> {
         let mut req = self.get(&format!("/proposals/{}", dao_id));
         if let Some(s) = status {
             req = req.query(&[("statuses", s)]);
-        }
-        if let Some(p) = page {
-            req = req.query(&[("page", &p.to_string())]);
-        }
-        if let Some(ps) = page_size {
-            req = req.query(&[("pageSize", &ps.to_string())]);
         }
         let resp = req.send().wrap_err("Failed to list proposals")?;
         if !resp.status().is_success() {
