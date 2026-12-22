@@ -12,6 +12,7 @@ mod auth;
 mod catalog;
 mod config;
 mod deposit;
+mod export_history;
 mod legacy;
 mod members;
 mod payments;
@@ -109,6 +110,11 @@ pub enum Command {
     #[strum_discriminants(strum(message = "activity       -   View recent transaction activity"))]
     /// View recent transaction activity
     Activity(self::assets::Activity),
+    #[strum_discriminants(strum(
+        message = "export-history -   Save the transaction history to a CSV, JSON or XLSX file"
+    ))]
+    /// Save the transaction history to a CSV, JSON or XLSX file
+    ExportHistory(self::export_history::ExportHistory),
     #[strum_discriminants(strum(message = "auth           -   Login, logout, and account info"))]
     /// Login, logout, and account info
     Auth(self::auth::Auth),

@@ -1,6 +1,6 @@
 # Near Business CLI
 
-Manage your confidential [Near Business](https://business.near.com) treasuries from the command line: view assets, members and activity, get deposit addresses, request payments, bulk payments, swaps and limit orders, and vote on requests.
+Manage your confidential [Near Business](https://business.near.com) treasuries from the command line: view assets, members and activity, export the transaction history, get deposit addresses, request payments, bulk payments, swaps and limit orders, and vote on requests.
 
 ## Install
 
@@ -80,6 +80,16 @@ near-business deposit <treasury> <token> from-network <network>
 - `<network>`: the network the deposit is sent on, e.g. `base`, `solana`, `near` or `bnb-smart-chain`. Use `near.com` for a deposit from another near.com account.
 
 The CLI prints the address, plus the memo and the minimum amount when there is one. If it prints a memo, the deposit must include it.
+
+### Export the transaction history
+
+```sh
+near-business export-history <treasury> from-date 2026-11-01 to-date 2026-11-30 to-file november.csv
+```
+
+- Both days are included, in UTC, like the dates in the file.
+- The file extension sets the format: `.csv`, `.json` or `.xlsx`. An existing file is never overwritten.
+- The plan limits how far back the export can go. On some plans the number of exports is limited too, and each run of this command uses one.
 
 ### Manage the address book
 

@@ -397,6 +397,52 @@ impl ApiClient {
         self.send_json(what, self.post(path).json(body))
     }
 
+    /// Asks the backend to sync the confidential history now. Not an error
+    /// when it was synced seconds ago (429).
+    #[tracing::instrument(name = "Refreshing transaction history ...", skip_all)]
+    pub fn refresh_history(&self, treasury_id: &str) -> Result<()> {
+        let resp = self
+            .post("/confidential/history-refresh")
+            .json(&serde_json::json!({ "accountId": treasury_id }))
+            .send()
+            .wrap_err("Failed to refresh history")?;
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(());
+        }
+        let body = resp.text().unwrap_or_default();
+        Err(eyre!("Refresh history failed ({}): {}", status, body))
+    }
+
+    /// The history as a file in `format` (`csv`, `json` or `xlsx`).
+    #[tracing::instrument(name = "Generating export ...", skip_all)]
+    pub fn export_history(
+        &self,
+        treasury_id: &str,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        format: &str,
+        generated_by: &str,
+    ) -> Result<Vec<u8>> {
+        let resp = self
+            .get("/balance-history/export")
+            .query(&[
+                ("accountId", treasury_id),
+                ("startTime", &start.to_rfc3339()),
+                ("endTime", &end.to_rfc3339()),
+                ("format", format),
+                ("generatedBy", generated_by),
+            ])
+            .send()
+            .wrap_err("Failed to export history")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().unwrap_or_default();
+            return Err(eyre!("Export history failed ({}): {}", status, body));
+        }
+        Ok(resp.bytes().wrap_err("Failed to download export")?.to_vec())
+    }
+
     #[tracing::instrument(name = "Fetching deposit networks ...", skip_all)]
     pub fn get_deposit_tokens(&self) -> Result<BridgeAssetsResponse> {
         self.send_json("Get deposit tokens", self.get("/intents/deposit-tokens"))
