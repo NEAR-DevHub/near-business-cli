@@ -72,7 +72,8 @@ pub struct SimplifiedToken {
     pub symbol: String,
     pub balance: Balance,
     pub decimals: u8,
-    pub price: String,
+    /// USD price of one token. Missing when unknown.
+    pub price: Option<String>,
     pub name: String,
     pub icon: Option<String>,
     #[serde(default)]
@@ -119,12 +120,9 @@ pub struct StakingBalance {
 #[serde(rename_all = "camelCase")]
 pub struct LockupBalance {
     pub total: String,
-    pub locked: String,
-    pub liquid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Proposal {
     pub id: u64,
     pub proposer: String,
@@ -137,6 +135,17 @@ pub struct Proposal {
     pub votes: HashMap<String, Vote>,
     #[serde(default)]
     pub submission_time: String,
+    /// What a confidential request pays or swaps. Sent only to signed-in
+    /// treasury members; read by `requests::details`.
+    #[serde(default)]
+    pub confidential_metadata: Option<serde_json::Value>,
+    /// After approval, what came of the 1Click swap or payment it funded,
+    /// e.g. `SUCCESS`.
+    #[serde(default)]
+    pub swap_status: Option<String>,
+    /// The limit order a request funds.
+    #[serde(default)]
+    pub order: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -185,8 +194,6 @@ impl std::fmt::Display for Vote {
 pub struct PaginatedProposals {
     pub proposals: Vec<Proposal>,
     pub total: usize,
-    pub page: usize,
-    pub page_size: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +237,19 @@ pub struct BridgeNetwork {
     pub name: String,
     pub symbol: String,
     pub decimals: u8,
+    /// Bridge chain id, e.g. `eth:8453` or `sol:mainnet`.
+    #[serde(default)]
+    pub chain_id: String,
+    /// NEAR Intents id the asset is held as, when it isn't `id`.
+    #[serde(default)]
+    pub balance_asset_id: Option<String>,
+    /// 1Click routing id for deposits from and withdrawals to this chain,
+    /// when it isn't `id` (e.g. `1cs_v1:btc:native:coin` for BTC).
+    #[serde(default)]
+    pub quote_asset_id: Option<String>,
+    /// Retired asset: a treasury may still hold it, but can't receive it.
+    #[serde(default)]
+    pub holding_only: bool,
     #[serde(default)]
     pub min_deposit_amount: Option<String>,
     #[serde(default)]
@@ -240,8 +260,79 @@ pub struct BridgeNetwork {
 #[serde(rename_all = "camelCase")]
 pub struct BridgeAsset {
     pub id: String,
+    /// Ticker, e.g. `USDC`.
+    #[serde(default)]
+    pub asset_name: Option<String>,
     pub name: String,
     pub networks: Vec<BridgeNetwork>,
+}
+
+impl BridgeNetwork {
+    /// 1Click id for moving the asset from or to this chain.
+    pub fn routing_id(&self) -> &str {
+        [&self.quote_asset_id, &self.balance_asset_id]
+            .into_iter()
+            .flatten()
+            .find(|id| !id.is_empty())
+            .unwrap_or(&self.id)
+    }
+
+    /// NEAR Intents id the treasury holds the asset as.
+    pub fn held_id(&self) -> &str {
+        self.balance_asset_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.id)
+    }
+
+    /// Ticker as the web app shows it.
+    pub fn display_symbol(&self) -> &str {
+        if self.symbol == "wNEAR" {
+            "NEAR"
+        } else {
+            &self.symbol
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepositAddress {
+    pub address: String,
+    /// Smallest deposit 1Click bridges, in smallest units.
+    #[serde(default)]
+    pub min_amount: Option<String>,
+    #[serde(default)]
+    pub memo: Option<String>,
+    #[serde(default)]
+    pub time_estimate_sec: Option<u64>,
+}
+
+/// Firm 1Click amounts of one leg of a bulk payment.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkLegQuote {
+    pub amount_in_formatted: String,
+    pub amount_out_formatted: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkPrepareResponse {
+    /// Hash of the treasury → bulk account transfer, the one the DAO signs.
+    pub header_payload_hash: String,
+    pub recipient_payload_hashes: Vec<String>,
+    /// Same order as the requested payments.
+    pub recipient_quotes: Vec<BulkLegQuote>,
+    pub header_quote: BulkLegQuote,
+    #[serde(default)]
+    pub mpc_domain_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BulkActivationStatus {
+    /// `active`, `awaiting_approval`, `failed` or `inactive`.
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,4 +368,44 @@ pub struct BalanceChange {
     pub swap: Option<serde_json::Value>,
     pub action_kind: Option<String>,
     pub method_name: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows as the backend's `SimplifiedToken` serializes them. One row that
+    /// doesn't parse would hide every asset and block payments.
+    #[test]
+    fn reads_assets_without_a_price_and_lockups() {
+        let token = |id: &str, residency: &str, price: serde_json::Value, balance| {
+            serde_json::json!({
+                "id": id, "contractId": null, "lockupInstanceId": null, "ftLockupSchedule": null,
+                "residency": residency, "network": "near", "chainName": "NEAR", "symbol": "NEAR",
+                "balance": balance, "decimals": 24, "price": price, "name": "NEAR",
+                "icon": null, "chainIcons": null,
+            })
+        };
+        let assets: Vec<SimplifiedToken> = serde_json::from_value(serde_json::json!([
+            token("a", "Intents", serde_json::Value::Null, serde_json::json!({
+                "Standard": { "total": "5", "locked": "0" }
+            })),
+            token("b", "Lockup", serde_json::json!("2.1"), serde_json::json!({
+                "Vested": {
+                    "total": "7", "storageLocked": "1", "totalAllocated": "7", "unvested": "0",
+                    "staked": "0", "unstakedBalance": "0", "canWithdraw": false, "stakingPoolId": null
+                }
+            })),
+            token("c", "Staked", serde_json::json!("2.1"), serde_json::json!({
+                "Staked": { "stakedBalance": "3", "unstakedBalance": "0", "canWithdraw": false, "pools": [] }
+            })),
+        ]))
+        .unwrap();
+        assert_eq!(assets[0].price, None);
+        assert_eq!(assets[1].price.as_deref(), Some("2.1"));
+        assert!(matches!(&assets[1].balance, Balance::Vested(lockup) if lockup.total == "7"));
+        assert!(
+            matches!(&assets[2].balance, Balance::Staked(staking) if staking.staked_balance == "3")
+        );
+    }
 }

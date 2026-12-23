@@ -1,6 +1,8 @@
+mod details;
+mod status;
+
 use crate::api::ApiClient;
 use crate::config::{NearBusinessContext, TreasuryContext};
-use crate::types::ProposalStatus;
 use colored::Colorize;
 use strum::{EnumDiscriminants, EnumIter, EnumMessage};
 
@@ -51,20 +53,20 @@ impl From<RequestsTreasuryContext> for TreasuryContext {
 #[strum_discriminants(derive(EnumMessage, EnumIter))]
 /// Select requests action
 pub enum RequestsCommand {
-    #[strum_discriminants(strum(message = "list     -   List proposals"))]
-    /// List proposals
+    #[strum_discriminants(strum(message = "list     -   List requests"))]
+    /// List requests
     List(RequestsList),
-    #[strum_discriminants(strum(message = "view     -   View proposal details"))]
-    /// View proposal details
+    #[strum_discriminants(strum(message = "view     -   View request details"))]
+    /// View request details
     View(RequestsView),
-    #[strum_discriminants(strum(message = "pending  -   List pending (in-progress) proposals"))]
-    /// List pending proposals
+    #[strum_discriminants(strum(message = "pending  -   List requests waiting for votes"))]
+    /// List requests waiting for votes
     Pending(RequestsPending),
-    #[strum_discriminants(strum(message = "approve  -   Approve a proposal"))]
-    /// Approve a proposal
+    #[strum_discriminants(strum(message = "approve  -   Approve a request"))]
+    /// Approve a request
     Approve(RequestsApprove),
-    #[strum_discriminants(strum(message = "reject   -   Reject a proposal"))]
-    /// Reject a proposal
+    #[strum_discriminants(strum(message = "reject   -   Reject a request"))]
+    /// Reject a request
     Reject(RequestsReject),
 }
 
@@ -74,28 +76,43 @@ pub enum RequestsCommand {
 #[interactive_clap(input_context = TreasuryContext)]
 #[interactive_clap(output_context = RequestsListContext)]
 pub struct RequestsList {
-    #[interactive_clap(long)]
     #[interactive_clap(skip_default_input_arg)]
-    /// Filter by status (InProgress, Approved, Rejected, Expired)
+    /// Which requests: in-progress, approved, rejected, expired, failed or all
     status: String,
+}
+
+/// `list` values and the backend's status filter for each.
+const LIST_STATUSES: [(&str, Option<&str>); 6] = [
+    ("all", None),
+    ("in-progress", Some("InProgress")),
+    ("approved", Some("Approved")),
+    ("rejected", Some("Rejected")),
+    ("expired", Some("Expired")),
+    ("failed", Some("Failed")),
+];
+
+fn status_filter(input: &str) -> color_eyre::eyre::Result<Option<&'static str>> {
+    LIST_STATUSES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(input.trim()))
+        .map(|(_, filter)| *filter)
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "Unknown status '{input}': use one of {}",
+                LIST_STATUSES
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
 }
 
 impl RequestsList {
     fn input_status(_context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
-        let options = vec![
-            "All",
-            "InProgress",
-            "Approved",
-            "Rejected",
-            "Expired",
-            "Failed",
-        ];
-        let selection = inquire::Select::new("Filter by status:", options).prompt()?;
-        if selection == "All" {
-            Ok(Some(String::new()))
-        } else {
-            Ok(Some(selection.to_string()))
-        }
+        let options: Vec<&str> = LIST_STATUSES.iter().map(|(name, _)| *name).collect();
+        let selection = inquire::Select::new("Which requests?", options).prompt()?;
+        Ok(Some(selection.to_string()))
     }
 }
 
@@ -103,7 +120,7 @@ impl RequestsList {
 pub struct RequestsListContext;
 
 impl RequestsListContext {
-    #[tracing::instrument(name = "Listing proposals ...", skip_all)]
+    #[tracing::instrument(name = "Listing requests ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         scope: &<RequestsList as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
@@ -111,33 +128,21 @@ impl RequestsListContext {
         let treasury_id = &previous_context.treasury_id;
         let api = ApiClient::new(&previous_context.config);
 
-        let status_filter = if scope.status.is_empty() {
-            None
-        } else {
-            Some(scope.status.as_str())
-        };
-
-        let result = api.list_proposals(treasury_id, status_filter, Some(1), Some(25))?;
+        let result = api.list_proposals(treasury_id, status_filter(&scope.status)?)?;
 
         if result.proposals.is_empty() {
-            tracing::info!("{}", "No proposals found.".dimmed());
+            tracing::info!("{}", "No requests found.".dimmed());
             return Ok(Self);
         }
 
         tracing::info!(
             "{}",
-            format!(
-                "Proposals for {} (page {}/{}, total {})",
-                treasury_id,
-                result.page,
-                (result.total + result.page_size - 1) / result.page_size.max(1),
-                result.total,
-            )
-            .cyan()
-            .bold()
+            format!("{} requests for {}", result.total, treasury_id)
+                .cyan()
+                .bold()
         );
 
-        print_proposals_table(&result.proposals);
+        print_proposals_table(&api, treasury_id, &result.proposals);
 
         Ok(Self)
     }
@@ -149,7 +154,7 @@ impl RequestsListContext {
 #[interactive_clap(input_context = TreasuryContext)]
 #[interactive_clap(output_context = RequestsViewContext)]
 pub struct RequestsView {
-    /// Proposal ID
+    /// Request ID
     proposal_id: u64,
 }
 
@@ -157,7 +162,7 @@ pub struct RequestsView {
 pub struct RequestsViewContext;
 
 impl RequestsViewContext {
-    #[tracing::instrument(name = "Viewing proposal ...", skip_all)]
+    #[tracing::instrument(name = "Viewing request ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         scope: &<RequestsView as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
@@ -166,39 +171,83 @@ impl RequestsViewContext {
         let api = ApiClient::new(&previous_context.config);
         let proposal = api.get_proposal(treasury_id, scope.proposal_id)?;
 
-        tracing::info!("{}", format!("Proposal #{}", proposal.id).cyan().bold());
-        tracing::info!("Status:      {}", format_status(&proposal.status));
-        tracing::info!("Proposer:    {}", proposal.proposer);
-        tracing::info!("Description: {}", proposal.description);
-        tracing::info!("Submitted:   {}", proposal.submission_time);
+        out!("{}", format!("Request #{}", proposal.id).cyan().bold());
+        let period = treasury_period(&api, treasury_id);
+        out!(
+            "Status:      {}",
+            color_status(status::shown(&proposal, period, status::now_ns()))
+        );
+        out!("Proposer:    {}", crate::display::safe(&proposal.proposer));
+        out!(
+            "Description: {}",
+            crate::display::safe(&proposal.description)
+        );
+        out!(
+            "Submitted:   {}",
+            format_submission_time(&proposal.submission_time)
+        );
 
-        tracing::info!("{}", "Kind:".bold());
-        tracing::info!(
+        print_details(&api, treasury_id, &proposal);
+
+        out!("{}", "Kind:".bold());
+        out!(
             "{}",
             serde_json::to_string_pretty(&proposal.kind).unwrap_or_default()
         );
 
         if !proposal.votes.is_empty() {
-            tracing::info!("{}", "Votes:".bold());
+            out!("{}", "Votes:".bold());
             for (voter, vote) in &proposal.votes {
                 let vote_str = match vote {
                     crate::types::Vote::Approve => "Approve".green().to_string(),
                     crate::types::Vote::Reject => "Reject".red().to_string(),
                     crate::types::Vote::Remove => "Remove".yellow().to_string(),
                 };
-                tracing::info!("  {} → {}", voter, vote_str);
+                out!("  {} → {}", voter, vote_str);
             }
         }
 
         if !proposal.vote_counts.is_empty() {
-            tracing::info!("{}", "Vote counts by role:".bold());
+            out!("{}", "Vote counts by role:".bold());
             for (role, counts) in &proposal.vote_counts {
-                tracing::info!("  {}: {}", role, counts);
+                out!(
+                    "  {}: {}",
+                    crate::roles::role_display_name(role),
+                    format_vote_counts(counts)
+                );
             }
         }
 
         Ok(Self)
     }
+}
+
+/// Nanoseconds since the epoch, as the contract stores them, to a UTC time.
+fn format_submission_time(nanos: &str) -> String {
+    nanos
+        .parse::<i64>()
+        .map(|nanos| {
+            chrono::DateTime::from_timestamp_nanos(nanos)
+                .format("%Y-%m-%d %H:%M UTC")
+                .to_string()
+        })
+        .unwrap_or_else(|_| nanos.to_string())
+}
+
+/// The contract counts votes as `[approve, reject, remove]`.
+fn format_vote_counts(counts: &serde_json::Value) -> String {
+    let count = |index: usize| {
+        counts.get(index).map_or_else(
+            || "0".to_string(),
+            |count| count.to_string().trim_matches('"').to_string(),
+        )
+    };
+    format!(
+        "{} approve, {} reject, {} remove",
+        count(0),
+        count(1),
+        count(2)
+    )
 }
 
 // --- Pending ---
@@ -212,28 +261,26 @@ pub struct RequestsPending {}
 pub struct RequestsPendingContext;
 
 impl RequestsPendingContext {
-    #[tracing::instrument(name = "Listing pending proposals ...", skip_all)]
+    #[tracing::instrument(name = "Listing pending requests ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         _scope: &<RequestsPending as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
         let treasury_id = &previous_context.treasury_id;
         let api = ApiClient::new(&previous_context.config);
-        let result = api.list_proposals(treasury_id, Some("InProgress"), Some(1), Some(50))?;
+        let result = api.list_proposals(treasury_id, Some("InProgress"))?;
 
         if result.proposals.is_empty() {
-            tracing::info!("{}", "No pending proposals.".green());
+            tracing::info!("{}", "No pending requests.".green());
             return Ok(Self);
         }
 
         tracing::info!(
             "{}",
-            format!("{} pending proposals", result.total)
-                .yellow()
-                .bold()
+            format!("{} pending requests", result.total).yellow().bold()
         );
 
-        print_proposals_table(&result.proposals);
+        print_proposals_table(&api, treasury_id, &result.proposals);
 
         Ok(Self)
     }
@@ -246,7 +293,7 @@ impl RequestsPendingContext {
 #[interactive_clap(output_context = RequestsApproveContext)]
 pub struct RequestsApprove {
     #[interactive_clap(skip_default_input_arg)]
-    /// Proposal ID to approve
+    /// Request ID to approve
     proposal_id: u64,
     #[interactive_clap(named_arg)]
     /// Select network
@@ -270,7 +317,7 @@ pub struct RequestsApproveContext {
 }
 
 impl RequestsApproveContext {
-    #[tracing::instrument(name = "Approving proposal ...", skip_all)]
+    #[tracing::instrument(name = "Approving request ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         scope: &<RequestsApprove as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
@@ -280,22 +327,22 @@ impl RequestsApproveContext {
             .config
             .account_id
             .as_deref()
-            .ok_or_else(|| {
-                color_eyre::eyre::eyre!("Not logged in. Run `near-business auth login` first.")
-            })?;
+            .ok_or_else(|| color_eyre::eyre::eyre!(crate::config::NOT_SIGNED_IN))?;
         let signer_id: near_primitives::types::AccountId = account_id
             .parse()
             .map_err(|e| color_eyre::eyre::eyre!("Invalid account ID: {}", e))?;
 
         let api = ApiClient::new(&previous_context.config);
         let proposal = api.get_proposal(treasury_id, scope.proposal_id)?;
+        ensure_votable(&api, treasury_id, &proposal)?;
 
         tracing::info!(
-            "{} proposal #{} on {}...",
+            "{} request #{} on {}...",
             "Approving".cyan(),
             scope.proposal_id,
             treasury_id
         );
+        print_details(&api, treasury_id, &proposal);
 
         Ok(Self {
             global_context: previous_context.global_context,
@@ -329,7 +376,7 @@ impl From<RequestsApproveContext> for near_cli_rs::commands::ActionContext {
 #[interactive_clap(output_context = RequestsRejectContext)]
 pub struct RequestsReject {
     #[interactive_clap(skip_default_input_arg)]
-    /// Proposal ID to reject
+    /// Request ID to reject
     proposal_id: u64,
     #[interactive_clap(named_arg)]
     /// Select network
@@ -353,7 +400,7 @@ pub struct RequestsRejectContext {
 }
 
 impl RequestsRejectContext {
-    #[tracing::instrument(name = "Rejecting proposal ...", skip_all)]
+    #[tracing::instrument(name = "Rejecting request ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         scope: &<RequestsReject as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
@@ -363,22 +410,22 @@ impl RequestsRejectContext {
             .config
             .account_id
             .as_deref()
-            .ok_or_else(|| {
-                color_eyre::eyre::eyre!("Not logged in. Run `near-business auth login` first.")
-            })?;
+            .ok_or_else(|| color_eyre::eyre::eyre!(crate::config::NOT_SIGNED_IN))?;
         let signer_id: near_primitives::types::AccountId = account_id
             .parse()
             .map_err(|e| color_eyre::eyre::eyre!("Invalid account ID: {}", e))?;
 
         let api = ApiClient::new(&previous_context.config);
         let proposal = api.get_proposal(treasury_id, scope.proposal_id)?;
+        ensure_votable(&api, treasury_id, &proposal)?;
 
         tracing::info!(
-            "{} proposal #{} on {}...",
+            "{} request #{} on {}...",
             "Rejecting".cyan(),
             scope.proposal_id,
             treasury_id
         );
+        print_details(&api, treasury_id, &proposal);
 
         Ok(Self {
             global_context: previous_context.global_context,
@@ -475,6 +522,7 @@ fn build_vote_action_context(
             Ok(())
         }),
         sign_as_delegate_action: true,
+        suppress_function_return_value: false,
         // proposalType "vote" is load-bearing: the backend only scans the vote
         // execution result for an MPC signature (and auto-submits the pending
         // confidential intent to 1Click) when the relay request is marked as a
@@ -484,6 +532,7 @@ fn build_vote_action_context(
             treasury_id,
             Some("vote".to_string()),
             Some(proposal_id),
+            None,
         )),
     }
 }
@@ -495,11 +544,11 @@ fn input_pending_proposal_id(
     action: &str,
 ) -> color_eyre::eyre::Result<Option<u64>> {
     let api = ApiClient::new(&context.config);
-    let result = api.list_proposals(&context.treasury_id, Some("InProgress"), Some(1), Some(50))?;
+    let result = api.list_proposals(&context.treasury_id, Some("InProgress"))?;
 
     if result.proposals.is_empty() {
         return Err(color_eyre::eyre::eyre!(
-            "No pending proposals to {} on {}.",
+            "No pending requests to {} on {}.",
             action,
             context.treasury_id
         ));
@@ -508,22 +557,29 @@ fn input_pending_proposal_id(
     tracing::info!(
         "{}",
         format!(
-            "{} pending proposals on {}",
+            "{} pending requests on {}",
             result.total, context.treasury_id
         )
         .cyan()
         .bold()
     );
-    print_proposals_table(&result.proposals);
+    print_proposals_table(&api, &context.treasury_id, &result.proposals);
 
+    let names = list_names(&api, &result.proposals);
     let options: Vec<String> = result
         .proposals
         .iter()
-        .map(|p| format!("#{} — {}", p.id, truncate_chars(&p.description, 60)))
+        .map(|p| {
+            format!(
+                "#{} — {}",
+                p.id,
+                truncate_chars(&request_summary(p, &context.treasury_id, &names), 60)
+            )
+        })
         .collect();
 
     let selection =
-        inquire::Select::new(&format!("Select proposal to {action}:"), options.clone()).prompt()?;
+        inquire::Select::new(&format!("Select request to {action}:"), options.clone()).prompt()?;
     let index = options.iter().position(|o| o == &selection).unwrap();
     Ok(Some(result.proposals[index].id))
 }
@@ -538,13 +594,60 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{truncated}...")
 }
 
-fn print_proposals_table(proposals: &[crate::types::Proposal]) {
+/// Prints what a confidential request pays or swaps, when it is one.
+fn print_details(api: &ApiClient, treasury_id: &str, proposal: &crate::types::Proposal) {
+    if !details::is_confidential(proposal) {
+        return;
+    }
+    let names = details::AssetNames::load(api);
+    let Some(decoded) = details::decode(proposal, treasury_id, &names) else {
+        return;
+    };
+    let url = format!(
+        "{}/{treasury_id}/requests/{}",
+        crate::config::APP_BASE_URL,
+        proposal.id
+    );
+    out!(
+        "{}",
+        "Confidential details (from Near Business; on chain the request only signs a hash):".bold()
+    );
+    for line in details::lines(&decoded, &url) {
+        out!("{}", crate::display::safe(&line));
+    }
+}
+
+/// Asset names, loaded only when a list holds a confidential request.
+fn list_names(api: &ApiClient, proposals: &[crate::types::Proposal]) -> details::AssetNames {
+    if proposals.iter().any(details::is_confidential) {
+        details::AssetNames::load(api)
+    } else {
+        details::AssetNames::default()
+    }
+}
+
+/// The decoded details of a confidential request, else its description.
+fn request_summary(
+    proposal: &crate::types::Proposal,
+    treasury_id: &str,
+    names: &details::AssetNames,
+) -> String {
+    details::decode(proposal, treasury_id, names).map_or_else(
+        || crate::display::safe(&proposal.description),
+        |d| crate::display::safe(&details::summary(&d)),
+    )
+}
+
+fn print_proposals_table(api: &ApiClient, treasury_id: &str, proposals: &[crate::types::Proposal]) {
+    let names = list_names(api, proposals);
+    let period = treasury_period(api, treasury_id);
+    let now = status::now_ns();
     let mut table = prettytable::Table::new();
     table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
     table.set_titles(prettytable::row![bFc => "ID", "Status", "Proposer", "Description", "Votes"]);
 
     for p in proposals {
-        let desc = truncate_chars(&p.description, 50);
+        let desc = truncate_chars(&request_summary(p, treasury_id, &names), 50);
 
         let vote_summary = if p.votes.is_empty() {
             "-".to_string()
@@ -559,13 +662,13 @@ fn print_proposals_table(proposals: &[crate::types::Proposal]) {
                 .values()
                 .filter(|v| matches!(v, crate::types::Vote::Reject))
                 .count();
-            format!("{} yes / {} no", approves, rejects)
+            format!("{approves} approve / {rejects} reject")
         };
 
         table.add_row(prettytable::Row::new(vec![
             prettytable::Cell::new(&p.id.to_string()),
-            status_cell(&p.status),
-            prettytable::Cell::new(&p.proposer),
+            status_cell(status::shown(p, period, now)),
+            prettytable::Cell::new(&crate::display::safe(&p.proposer)),
             prettytable::Cell::new(&desc),
             prettytable::Cell::new(&vote_summary),
         ]));
@@ -573,49 +676,59 @@ fn print_proposals_table(proposals: &[crate::types::Proposal]) {
     tracing_indicatif::suspend_tracing_indicatif(|| table.printstd());
 }
 
-fn format_status(status: &ProposalStatus) -> String {
-    match status {
-        ProposalStatus::InProgress => "In Progress".yellow().to_string(),
-        ProposalStatus::Approved => "Approved".green().to_string(),
-        ProposalStatus::Rejected => "Rejected".red().to_string(),
-        ProposalStatus::Removed => "Removed".dimmed().to_string(),
-        ProposalStatus::Expired => "Expired".dimmed().to_string(),
-        ProposalStatus::Moved => "Moved".blue().to_string(),
-        ProposalStatus::Failed => "Failed".red().bold().to_string(),
+/// The treasury's voting period; the default when the policy can't be read.
+fn treasury_period(api: &ApiClient, treasury_id: &str) -> u64 {
+    api.get_treasury_policy(treasury_id)
+        .map(|policy| status::period_ns(&policy))
+        .unwrap_or(status::DEFAULT_PERIOD_NS)
+}
+
+/// Refuses a vote the contract would not count.
+fn ensure_votable(
+    api: &ApiClient,
+    treasury_id: &str,
+    proposal: &crate::types::Proposal,
+) -> color_eyre::eyre::Result<()> {
+    match status::shown(
+        proposal,
+        treasury_period(api, treasury_id),
+        status::now_ns(),
+    ) {
+        "In Progress" => Ok(()),
+        shown => Err(color_eyre::eyre::eyre!(
+            "Request #{} is {}: it can no longer be voted on.",
+            proposal.id,
+            shown.to_lowercase()
+        )),
     }
 }
 
-fn status_cell(status: &ProposalStatus) -> prettytable::Cell {
+fn color_status(label: &str) -> String {
+    match label {
+        "In Progress" | "Open" => label.yellow().to_string(),
+        "Approved" => label.green().to_string(),
+        "Rejected" | "Failed" => label.red().to_string(),
+        "Moved" => label.blue().to_string(),
+        _ => label.dimmed().to_string(),
+    }
+}
+
+fn status_cell(label: &str) -> prettytable::Cell {
     use prettytable::Attr;
     use prettytable::color;
-    match status {
-        ProposalStatus::InProgress => {
-            prettytable::Cell::new("In Progress").with_style(Attr::ForegroundColor(color::YELLOW))
-        }
-        ProposalStatus::Approved => {
-            prettytable::Cell::new("Approved").with_style(Attr::ForegroundColor(color::GREEN))
-        }
-        ProposalStatus::Rejected => {
-            prettytable::Cell::new("Rejected").with_style(Attr::ForegroundColor(color::RED))
-        }
-        ProposalStatus::Removed => {
-            prettytable::Cell::new("Removed").with_style(Attr::ForegroundColor(color::BRIGHT_BLACK))
-        }
-        ProposalStatus::Expired => {
-            prettytable::Cell::new("Expired").with_style(Attr::ForegroundColor(color::BRIGHT_BLACK))
-        }
-        ProposalStatus::Moved => {
-            prettytable::Cell::new("Moved").with_style(Attr::ForegroundColor(color::BLUE))
-        }
-        ProposalStatus::Failed => prettytable::Cell::new("Failed")
-            .with_style(Attr::ForegroundColor(color::RED))
-            .with_style(Attr::Bold),
-    }
+    let color = match label {
+        "In Progress" | "Open" => color::YELLOW,
+        "Approved" => color::GREEN,
+        "Rejected" | "Failed" => color::RED,
+        "Moved" => color::BLUE,
+        _ => color::BRIGHT_BLACK,
+    };
+    prettytable::Cell::new(label).with_style(Attr::ForegroundColor(color))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_chars;
+    use super::*;
 
     #[test]
     fn truncate_chars_is_utf8_safe() {
@@ -628,5 +741,28 @@ mod tests {
         assert_eq!(truncated.chars().count(), 20);
         assert!(truncated.ends_with("..."));
         assert!(truncate_chars("💸💸💸💸💸", 4).ends_with("..."));
+    }
+
+    #[test]
+    fn reads_vote_counts_and_submission_time_from_the_backend() {
+        let proposal: crate::types::Proposal = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "proposer": "agent.near",
+            "description": "",
+            "kind": "Vote",
+            "status": "InProgress",
+            "vote_counts": { "Approver": [1, "2", 0] },
+            "votes": {},
+            "submission_time": "1766416537000000000",
+        }))
+        .unwrap();
+        assert_eq!(
+            format_vote_counts(&proposal.vote_counts["Approver"]),
+            "1 approve, 2 reject, 0 remove"
+        );
+        assert_eq!(
+            format_submission_time(&proposal.submission_time),
+            "2025-12-22 15:15 UTC"
+        );
     }
 }

@@ -13,11 +13,23 @@ impl ApiClient {
         Self {
             client: reqwest::blocking::Client::builder()
                 .cookie_store(true)
+                // Quoting hundreds of bulk payment recipients outlasts
+                // reqwest's 30 s default.
+                .timeout(std::time::Duration::from_secs(300))
                 .build()
                 .expect("Failed to create HTTP client"),
             base_url: config.api_base.clone(),
             auth_token: config.auth_token.clone(),
         }
+    }
+
+    /// An account id for a URL path. Anything else could reach another
+    /// endpoint, e.g. `../user/treasuries`.
+    fn account_segment(account_id: &str) -> Result<&str> {
+        account_id
+            .parse::<near_primitives::types::AccountId>()
+            .map(|_| account_id)
+            .map_err(|e| eyre!("'{account_id}' is not a NEAR account id: {e}"))
     }
 
     fn url(&self, path: &str) -> String {
@@ -190,6 +202,7 @@ impl ApiClient {
             .wrap_err("Failed to parse treasury policy response")
     }
 
+    /// The treasury's confidential balance.
     #[tracing::instrument(name = "Fetching assets ...", skip_all)]
     pub fn get_assets(&self, account_id: &str) -> Result<Vec<SimplifiedToken>> {
         let resp = self
@@ -202,26 +215,24 @@ impl ApiClient {
             let body = resp.text().unwrap_or_default();
             return Err(eyre!("Get assets failed ({}): {}", status, body));
         }
-        resp.json().wrap_err("Failed to parse assets response")
+        let assets: Vec<SimplifiedToken> =
+            resp.json().wrap_err("Failed to parse assets response")?;
+        // The CLI works with the confidential balance only. Public balances
+        // (native NEAR, NEAR-chain tokens, staking, lockups) are managed in
+        // the web app.
+        Ok(assets
+            .into_iter()
+            .filter(|token| token.residency == TokenResidency::Intents)
+            .collect())
     }
 
+    /// Every matching proposal. The endpoint can also page (`page` from 0 and
+    /// `page_size`, in snake_case), oldest first unless sorted.
     #[tracing::instrument(name = "Listing proposals ...", skip_all)]
-    pub fn list_proposals(
-        &self,
-        dao_id: &str,
-        status: Option<&str>,
-        page: Option<usize>,
-        page_size: Option<usize>,
-    ) -> Result<PaginatedProposals> {
-        let mut req = self.get(&format!("/proposals/{}", dao_id));
+    pub fn list_proposals(&self, dao_id: &str, status: Option<&str>) -> Result<PaginatedProposals> {
+        let mut req = self.get(&format!("/proposals/{}", Self::account_segment(dao_id)?));
         if let Some(s) = status {
             req = req.query(&[("statuses", s)]);
-        }
-        if let Some(p) = page {
-            req = req.query(&[("page", &p.to_string())]);
-        }
-        if let Some(ps) = page_size {
-            req = req.query(&[("pageSize", &ps.to_string())]);
         }
         let resp = req.send().wrap_err("Failed to list proposals")?;
         if !resp.status().is_success() {
@@ -235,7 +246,11 @@ impl ApiClient {
     #[tracing::instrument(name = "Fetching proposal ...", skip_all)]
     pub fn get_proposal(&self, dao_id: &str, proposal_id: u64) -> Result<Proposal> {
         let resp = self
-            .get(&format!("/proposal/{}/{}", dao_id, proposal_id))
+            .get(&format!(
+                "/proposal/{}/{}",
+                Self::account_segment(dao_id)?,
+                proposal_id
+            ))
             .send()
             .wrap_err("Failed to get proposal")?;
         if !resp.status().is_success() {
@@ -353,6 +368,158 @@ impl ApiClient {
         resp.json().wrap_err("Failed to parse swap tokens")
     }
 
+    /// Sends a JSON request to the backend and parses the JSON reply. `what`
+    /// names the step in error messages.
+    fn send_json<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> Result<T> {
+        let resp = request
+            .send()
+            .wrap_err_with(|| format!("{what}: request failed"))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .wrap_err_with(|| format!("{what}: no response"))?;
+        if !status.is_success() {
+            return Err(eyre!("{what} failed ({status}): {body}"));
+        }
+        tracing::info!(
+            target: "near_teach_me",
+            parent: &tracing::Span::none(),
+            "{what}, response:\n{body}",
+        );
+        serde_json::from_str(&body).wrap_err_with(|| format!("{what}: unexpected response"))
+    }
+
+    fn post_json<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<T> {
+        tracing::info!(
+            target: "near_teach_me",
+            parent: &tracing::Span::none(),
+            "I am making HTTP POST {} with body:\n{}",
+            self.url(path),
+            serde_json::to_string_pretty(body).unwrap_or_default()
+        );
+        self.send_json(what, self.post(path).json(body))
+    }
+
+    /// Asks the backend to sync the confidential history now. Not an error
+    /// when it was synced seconds ago (429).
+    #[tracing::instrument(name = "Refreshing transaction history ...", skip_all)]
+    pub fn refresh_history(&self, treasury_id: &str) -> Result<()> {
+        let resp = self
+            .post("/confidential/history-refresh")
+            .json(&serde_json::json!({ "accountId": treasury_id }))
+            .send()
+            .wrap_err("Failed to refresh history")?;
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(());
+        }
+        let body = resp.text().unwrap_or_default();
+        Err(eyre!("Refresh history failed ({}): {}", status, body))
+    }
+
+    /// The history as a file in `format` (`csv`, `json` or `xlsx`).
+    #[tracing::instrument(name = "Generating export ...", skip_all)]
+    pub fn export_history(
+        &self,
+        treasury_id: &str,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        format: &str,
+        generated_by: &str,
+    ) -> Result<Vec<u8>> {
+        let resp = self
+            .get("/balance-history/export")
+            .query(&[
+                ("accountId", treasury_id),
+                ("startTime", &start.to_rfc3339()),
+                ("endTime", &end.to_rfc3339()),
+                ("format", format),
+                ("generatedBy", generated_by),
+            ])
+            .send()
+            .wrap_err("Failed to export history")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().unwrap_or_default();
+            return Err(eyre!("Export history failed ({}): {}", status, body));
+        }
+        Ok(resp.bytes().wrap_err("Failed to download export")?.to_vec())
+    }
+
+    /// Networks the web app's address book uses, as `(key, name)`.
+    #[tracing::instrument(name = "Fetching networks ...", skip_all)]
+    pub fn get_chains(&self) -> Result<Vec<(String, String)>> {
+        #[derive(serde::Deserialize)]
+        struct Chain {
+            key: String,
+            name: String,
+        }
+        let chains: Vec<Chain> = self.send_json("Get networks", self.get("/chains"))?;
+        Ok(chains.into_iter().map(|c| (c.key, c.name)).collect())
+    }
+
+    #[tracing::instrument(name = "Fetching deposit networks ...", skip_all)]
+    pub fn get_deposit_tokens(&self) -> Result<BridgeAssetsResponse> {
+        self.send_json("Get deposit tokens", self.get("/intents/deposit-tokens"))
+    }
+
+    #[tracing::instrument(name = "Getting deposit address ...", skip_all)]
+    pub fn get_deposit_address(&self, body: &serde_json::Value) -> Result<DepositAddress> {
+        self.post_json("Get deposit address", "/intents/deposit-address", body)
+    }
+
+    /// Places a limit order at 1Click. Returns the quote-shaped metadata
+    /// `generate_intent` signs to fund it, the same way a swap quote is.
+    #[tracing::instrument(name = "Creating limit order ...", skip_all)]
+    pub fn create_limit_order(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
+        let response: serde_json::Value =
+            self.post_json("Create limit order", "/intents/orders", body)?;
+        response
+            .get("quoteMetadata")
+            .cloned()
+            .ok_or_else(|| eyre!("No quoteMetadata in the limit order response"))
+    }
+
+    #[tracing::instrument(name = "Checking bulk payments ...", skip_all)]
+    pub fn get_bulk_activation(&self, dao_id: &str) -> Result<BulkActivationStatus> {
+        self.send_json(
+            "Get bulk payment status",
+            self.get("/confidential-intents/bulk-payment/activation")
+                .query(&[("daoId", dao_id)]),
+        )
+    }
+
+    /// Fetches firm quotes for every recipient. Spends nothing: a batch
+    /// payment credit is only used by `confirm_bulk_payment`.
+    #[tracing::instrument(name = "Quoting bulk payment ...", skip_all)]
+    pub fn prepare_bulk_payment(&self, body: &serde_json::Value) -> Result<BulkPrepareResponse> {
+        self.post_json(
+            "Prepare bulk payment",
+            "/confidential-intents/bulk-payment/prepare",
+            body,
+        )
+    }
+
+    /// Stores the notes and uses one batch payment credit.
+    #[tracing::instrument(name = "Confirming bulk payment ...", skip_all)]
+    pub fn confirm_bulk_payment(&self, body: &serde_json::Value) -> Result<()> {
+        self.post_json::<serde_json::Value>(
+            "Confirm bulk payment",
+            "/confidential-intents/bulk-payment/confirm",
+            body,
+        )
+        .map(|_| ())
+    }
+
     #[tracing::instrument(name = "Getting intents quote ...", skip_all)]
     pub fn get_intents_quote(&self, request: &serde_json::Value) -> Result<serde_json::Value> {
         tracing::info!(
@@ -418,7 +585,7 @@ impl ApiClient {
     }
 
     #[tracing::instrument(name = "Relaying delegate action ...", skip_all)]
-    pub fn relay_delegate_action(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
+    pub fn relay_delegate_action(&self, body: &serde_json::Value) -> RelayReply {
         tracing::info!(
             target: "near_teach_me",
             parent: &tracing::Span::none(),
@@ -430,24 +597,145 @@ impl ApiClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("<none>")
         );
-        let resp = self
-            .post("/relay/delegate-action")
-            .json(body)
-            .send()
-            .wrap_err("Failed to relay delegate action")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().unwrap_or_default();
-            return Err(eyre!("Relay failed ({}): {}", status, text));
-        }
-        let result: serde_json::Value = resp.json().wrap_err("Failed to parse relay response")?;
+        let response = self.post("/relay/delegate-action").json(body).send();
+        let (status, body) = match response {
+            Ok(response) => {
+                let status = response.status();
+                match response.text() {
+                    Ok(body) => (status, body),
+                    Err(e) => return RelayReply::Unknown(format!("the reply was cut off: {e}")),
+                }
+            }
+            // Never reached the backend, so there is nothing to look for.
+            Err(e) if e.is_connect() || e.is_builder() => {
+                return RelayReply::Failed(format!("could not reach Near Business: {e}"));
+            }
+            Err(e) => return RelayReply::Unknown(format!("no reply from Near Business: {e}")),
+        };
         tracing::info!(
             target: "near_teach_me",
             parent: &tracing::Span::none(),
-            "Relay response:\n{}",
-            serde_json::to_string_pretty(&result).unwrap_or_default()
+            "Relay response ({status}):\n{body}",
         );
-        Ok(result)
+        RelayReply::from_response(status, &body)
+    }
+
+    /// Current state of a submission the relay answered `Pending` for. An
+    /// error means the state could not be read, not that the relay failed.
+    pub fn get_relay_submission(&self, submission_id: &str) -> Result<RelayReply> {
+        // The id comes from the backend: a UUID, never a path.
+        if submission_id.is_empty()
+            || !submission_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return Err(eyre!("Unexpected submission id '{submission_id}'"));
+        }
+        let resp = self
+            .get(&format!("/relay/submissions/{submission_id}"))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .wrap_err("Failed to read the submission")?;
+        let status = resp.status();
+        let body = resp.text().wrap_err("Failed to read the submission")?;
+        if !status.is_success() {
+            return Err(eyre!("Read submission failed ({}): {}", status, body));
+        }
+        let submission = serde_json::from_str(&body).wrap_err("Unexpected submission status")?;
+        Ok(RelayReply::from_submission(submission))
+    }
+}
+
+/// What is known about a relayed transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayReply {
+    /// On chain. Proposal ids are missing when the backend didn't find them.
+    Succeeded { proposal_ids: Vec<u64> },
+    /// Accepted and still being sent.
+    Pending { submission_id: String },
+    /// Certainly without effect, so it is safe to try again.
+    Failed(String),
+    /// May or may not take effect. Never offer to try again: that could
+    /// create the same request twice.
+    Unknown(String),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelaySubmission {
+    submission_id: String,
+    state: String,
+    #[serde(default)]
+    proposal_ids: Option<Vec<u64>>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+impl RelayReply {
+    fn from_response(status: reqwest::StatusCode, body: &str) -> Self {
+        let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+
+        if status == reqwest::StatusCode::ACCEPTED {
+            return match serde_json::from_value(json) {
+                Ok(submission) => Self::from_submission(submission),
+                Err(_) => Self::Unknown(format!("unexpected reply ({status}): {body}")),
+            };
+        }
+        if status.is_success() {
+            return match json.get("success").and_then(|v| v.as_bool()) {
+                Some(true) => Self::Succeeded {
+                    proposal_ids: json
+                        .get("proposalIds")
+                        .and_then(|ids| serde_json::from_value(ids.clone()).ok())
+                        .unwrap_or_default(),
+                },
+                Some(false) => Self::Failed(body.to_string()),
+                None => Self::Unknown(format!("unexpected reply ({status}): {body}")),
+            };
+        }
+        match json.get("error").filter(|error| error.is_object()) {
+            Some(error) => Self::from_error(error),
+            // A plain rejection comes from the backend before it sends
+            // anything. A server error without the backend's own error body
+            // may come from a proxy that gave up waiting.
+            None if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT => {
+                Self::Failed(format!("{status}: {body}"))
+            }
+            None => Self::Unknown(format!("{status}: {body}")),
+        }
+    }
+
+    fn from_submission(submission: RelaySubmission) -> Self {
+        match submission.state.as_str() {
+            "succeeded" => Self::Succeeded {
+                proposal_ids: submission.proposal_ids.unwrap_or_default(),
+            },
+            "pending" => Self::Pending {
+                submission_id: submission.submission_id,
+            },
+            "failed" => match &submission.error {
+                Some(error) => Self::from_error(error),
+                None => Self::Failed("the transaction was not sent".to_string()),
+            },
+            // `manual_review`, or a state this version doesn't know.
+            state => Self::Unknown(format!("submission state: {state}")),
+        }
+    }
+
+    /// The backend's `{ code, funds_state, retryable, details }`.
+    fn from_error(error: &serde_json::Value) -> Self {
+        let text = |pointer: &str| error.pointer(pointer).and_then(|v| v.as_str());
+        let mut message = text("/code").unwrap_or("unknown error").to_string();
+        if let Some(reason) = text("/details/reason") {
+            message.push_str(&format!(" ({reason})"));
+        }
+        if let Some(tx_hash) = text("/details/tx_hash") {
+            message.push_str(&format!(", transaction {tx_hash}"));
+        }
+        match text("/funds_state") {
+            Some("none" | "not_sent" | "failed_onchain") => Self::Failed(message),
+            _ => Self::Unknown(message),
+        }
     }
 }
 
@@ -458,4 +746,99 @@ pub struct CreateAddressBookEntryRequest {
     pub address: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(status: u16, body: &str) -> RelayReply {
+        RelayReply::from_response(reqwest::StatusCode::from_u16(status).unwrap(), body)
+    }
+
+    #[test]
+    fn success_carries_the_proposal_ids() {
+        assert_eq!(
+            reply(200, r#"{"success":true,"proposalIds":[42],"txHash":"h"}"#),
+            RelayReply::Succeeded {
+                proposal_ids: vec![42]
+            }
+        );
+        assert_eq!(
+            reply(200, r#"{"success":true,"txHash":"h"}"#),
+            RelayReply::Succeeded {
+                proposal_ids: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn accepted_is_pending_and_not_a_failure() {
+        assert_eq!(
+            reply(
+                202,
+                r#"{"submissionId":"s-1","treasuryId":"t","state":"pending"}"#
+            ),
+            RelayReply::Pending {
+                submission_id: "s-1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn only_certain_failures_are_failures() {
+        let error = |funds_state: &str| {
+            format!(
+                r#"{{"error":{{"code":"X","funds_state":"{funds_state}","retryable":false,"details":{{"tx_hash":"h","reason":"R"}}}}}}"#
+            )
+        };
+        for state in ["none", "not_sent", "failed_onchain"] {
+            assert_eq!(
+                reply(422, &error(state)),
+                RelayReply::Failed("X (R), transaction h".to_string()),
+                "{state}"
+            );
+        }
+        for state in ["unknown", "something_new"] {
+            assert!(
+                matches!(reply(504, &error(state)), RelayReply::Unknown(_)),
+                "{state}"
+            );
+        }
+        assert!(matches!(
+            reply(400, "Invalid action"),
+            RelayReply::Failed(_)
+        ));
+        // From a proxy: the backend may still be working on it.
+        for status in [408, 500, 502, 504] {
+            assert!(
+                matches!(reply(status, "<html>"), RelayReply::Unknown(_)),
+                "{status}"
+            );
+        }
+        assert!(matches!(reply(200, "<html>"), RelayReply::Unknown(_)));
+    }
+
+    #[test]
+    fn submission_states() {
+        let submission = |json: &str| {
+            RelayReply::from_submission(serde_json::from_str::<RelaySubmission>(json).unwrap())
+        };
+        assert_eq!(
+            submission(r#"{"submissionId":"s","state":"succeeded","proposalIds":[7]}"#),
+            RelayReply::Succeeded {
+                proposal_ids: vec![7]
+            }
+        );
+        assert_eq!(
+            submission(
+                r#"{"submissionId":"s","state":"failed","error":{"code":"TX_FAILED","funds_state":"failed_onchain"}}"#
+            ),
+            RelayReply::Failed("TX_FAILED".to_string())
+        );
+        assert!(matches!(
+            submission(r#"{"submissionId":"s","state":"manual_review"}"#),
+            RelayReply::Unknown(_)
+        ));
+    }
 }

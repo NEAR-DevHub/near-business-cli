@@ -46,20 +46,20 @@ impl AssetsContext {
 
         let mut table = prettytable::Table::new();
         table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
-        table.set_titles(prettytable::row![bFc => "Token", "Symbol", "Balance", "Price", "Type"]);
+        table
+            .set_titles(prettytable::row![bFc => "Token", "Symbol", "Network", "Balance", "Price"]);
 
         for token in &tokens {
             let balance_str = format_balance(&token.balance, token.decimals);
             table.add_row(prettytable::row![
                 token.name,
                 token.symbol,
+                token.chain_name,
                 balance_str,
-                if token.price == "0" {
-                    "-".to_string()
-                } else {
-                    format!("${}", token.price)
+                match token.price.as_deref() {
+                    None | Some("0") => "-".to_string(),
+                    Some(price) => format!("${price}"),
                 },
-                token.residency.to_string(),
             ]);
         }
         tracing_indicatif::suspend_tracing_indicatif(|| table.printstd());
@@ -168,7 +168,7 @@ impl ActivityContext {
                 &entry.block_time,
                 &entry.token_id,
                 entry.amount.to_string(),
-                entry.counterparty.as_deref().unwrap_or("-"),
+                crate::display::safe(entry.counterparty.as_deref().unwrap_or("-")),
                 entry
                     .value_usd
                     .map(|v| format!("${:.2}", v))

@@ -140,7 +140,7 @@ const EVM_CHAINS: &[&str] = &[
 
 /// Lowercased, with spaces, underscores and hyphens removed, so catalog
 /// display names ("BNB Smart Chain", "XRP Ledger") match their keys.
-fn compact_chain_key(network: &str) -> String {
+pub(crate) fn compact_chain_key(network: &str) -> String {
     network
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
@@ -303,6 +303,16 @@ fn strip_near_com_prefix(address: &str) -> Option<&str> {
 /// destination and rejected for every other one (as in the web app). Requiring
 /// it keeps an address like `0x…` from being sent to near.com when the sender
 /// meant a public chain, or the other way round.
+/// NEAR account ids are lowercase; implicit ones (`0x…`, hex) may be written
+/// in mixed case, as Ethereum addresses often are.
+fn near_account(account: &str) -> String {
+    if is_implicit_or_deterministic_near_address(account) {
+        account.to_lowercase()
+    } else {
+        account.to_string()
+    }
+}
+
 pub fn validate_recipient(address: &str, destination: Destination) -> Result<String, String> {
     let trimmed = address.trim();
     if trimmed.is_empty() {
@@ -321,7 +331,7 @@ pub fn validate_recipient(address: &str, destination: Destination) -> Result<Str
             let account = account.trim();
             validate_near_address_format(account)
                 .map_err(|e| format!("Invalid near.com recipient '{account}': {e}"))?;
-            Ok(account.to_string())
+            Ok(near_account(account))
         }
         Destination::Chain(chain) => {
             if stripped.is_some() {
@@ -336,6 +346,7 @@ pub fn validate_recipient(address: &str, destination: Destination) -> Result<Str
             if chain == Blockchain::Near {
                 validate_near_address_format(trimmed)
                     .map_err(|e| format!("Invalid NEAR recipient '{trimmed}': {e}"))?;
+                return Ok(near_account(trimmed));
             } else if !chain.matches_format(trimmed) {
                 return Err(format!(
                     "Invalid {} address '{trimmed}' (expected e.g. {})",
@@ -454,7 +465,7 @@ mod tests {
         );
         assert_eq!(
             validate_recipient(&format!("nearcom:{ETH}"), Destination::NearCom).unwrap(),
-            ETH
+            ETH.to_lowercase()
         );
         // Without the prefix a near.com recipient is rejected, so a public-chain
         // address can't end up on near.com by accident.
@@ -470,5 +481,24 @@ mod tests {
         );
         assert!(validate_recipient(&format!("nearcom:{ETH}"), chain("eth")).is_err());
         assert!(validate_recipient("nearcom:alice.near", chain("near")).is_err());
+    }
+
+    #[test]
+    fn mixed_case_implicit_accounts_are_lowercased() {
+        let mixed = "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B";
+        let lower = "0xab5801a7d398351b8be11c439e05c5b3259aec9b";
+        assert_eq!(
+            validate_recipient(&format!("nearcom:{mixed}"), Destination::NearCom).unwrap(),
+            lower
+        );
+        assert_eq!(
+            validate_recipient(mixed, Destination::Chain(Some(Blockchain::Near))).unwrap(),
+            lower
+        );
+        // Other chains keep their own checksum casing.
+        assert_eq!(
+            validate_recipient(mixed, Destination::Chain(Some(Blockchain::Ethereum))).unwrap(),
+            mixed
+        );
     }
 }

@@ -308,7 +308,7 @@ fn complete_login(
         authed_api.accept_terms()?;
     }
 
-    tracing::info!(
+    out!(
         "{} Logged in as {}",
         "✓".green().bold(),
         me.account_id.cyan()
@@ -343,7 +343,7 @@ impl LogoutContext {
         config.account_id = None;
         config.save()?;
 
-        tracing::info!("{} Logged out successfully", "✓".green().bold());
+        out!("{} Logged out successfully", "✓".green().bold());
         Ok(Self)
     }
 }
@@ -365,29 +365,29 @@ impl WhoamiContext {
         _scope: &<Whoami as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
         let api = ApiClient::new(&previous_context.config);
-        match api.get_me() {
-            Ok(me) => {
-                tracing::info!("Account:        {}", me.account_id.cyan());
-                tracing::info!(
-                    "Terms accepted: {}",
-                    if me.terms_accepted {
-                        "yes".green()
-                    } else {
-                        "no".red()
-                    }
-                );
+        let sign_in = "near-business auth login <account-id> sign-with-access-key-file <key-file>";
+        let Some(account) = previous_context.config.account_id.as_deref() else {
+            return Err(color_eyre::eyre::eyre!(crate::config::NOT_SIGNED_IN));
+        };
+        let me = match api.get_me() {
+            Ok(me) => me,
+            Err(e) if e.to_string().starts_with("Not authenticated") => {
+                return Err(color_eyre::eyre::eyre!(
+                    "The session of {account} has expired. Sign in again with `{sign_in}`."
+                ));
             }
-            Err(_) => {
-                if let Some(account) = &previous_context.config.account_id {
-                    tracing::info!("Stored account: {} {}", account, "(session expired)".red());
-                } else {
-                    tracing::info!(
-                        "{}",
-                        "Not logged in. Run `near-business auth login` first.".red()
-                    );
-                }
+            // Couldn't reach Near Business: the session may still be valid.
+            Err(e) => return Err(e.wrap_err("Could not check the session")),
+        };
+        out!("Account:        {}", me.account_id.cyan());
+        out!(
+            "Terms accepted: {}",
+            if me.terms_accepted {
+                "yes".green()
+            } else {
+                "no".red()
             }
-        }
+        );
         Ok(Self)
     }
 }
