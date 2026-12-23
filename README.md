@@ -56,7 +56,7 @@ You can stop after any part of a command in a terminal, and the CLI asks for the
 | Check a price | `near-business swap <treasury> show-price sell '10 NEAR' to-receive USDC@near` |
 | Swap now | `near-business swap <treasury> at-current-price sell '10 NEAR' to-receive USDC@near` |
 | Swap when the price is right | `near-business swap <treasury> place-limit-order sell '10 NEAR' to-receive USDC@near at-price 2.5` |
-| Top up the treasury | `near-business deposit <treasury> USDC from-network base` |
+| Top up the treasury | `near-business deposit <treasury> token USDC from-network base` |
 | Know which tokens and networks work | `near-business supported-tokens for-payments` (or `for-deposits`, `for-swaps`) |
 | Export transactions for accounting | `near-business export-history <treasury> from-date 2026-11-01 to-date 2026-11-30 to-file november.csv` |
 
@@ -125,7 +125,7 @@ near-business requests <treasury> view <request-id>
 ### Get a deposit address
 
 ```sh
-near-business deposit <treasury> <token> from-network <network>
+near-business deposit <treasury> token <token> from-network <network>
 ```
 
 - `<token>`: a symbol, e.g. `USDC`. `supported-tokens for-deposits` lists them all with their networks.

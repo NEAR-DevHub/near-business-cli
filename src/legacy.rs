@@ -27,7 +27,7 @@ pub fn translate(args: &[String]) -> Result<Option<Vec<String>>, String> {
 fn args_after_globals(args: &[String]) -> Vec<&str> {
     let start = args
         .iter()
-        .position(|arg| arg == "payments" || arg == "address-book")
+        .position(|arg| ["payments", "address-book", "requests"].contains(&arg.as_str()))
         .unwrap_or(args.len());
     args[start..].iter().map(String::as_str).collect()
 }
@@ -36,7 +36,7 @@ fn rewrite(args: &[String]) -> Option<Vec<String>> {
     // Global options may come before the command.
     let start = args
         .iter()
-        .position(|arg| arg == "payments" || arg == "address-book")?;
+        .position(|arg| ["payments", "address-book", "requests"].contains(&arg.as_str()))?;
     let (head, command) = args.split_at(start);
     let command: Vec<&str> = command.iter().map(String::as_str).collect();
 
@@ -84,6 +84,12 @@ fn rewrite(args: &[String]) -> Option<Vec<String>> {
             .to_vec(),
             &[],
         ),
+        ["requests", treasury, "list", "--status", status, tail @ ..] => (
+            ["requests", treasury, "list", &list_status(status)]
+                .map(str::to_string)
+                .to_vec(),
+            tail,
+        ),
         _ => return None,
     };
 
@@ -94,6 +100,21 @@ fn rewrite(args: &[String]) -> Option<Vec<String>> {
             .chain(tail.iter().map(|arg| arg.to_string()))
             .collect(),
     )
+}
+
+/// `InProgress` → `in-progress`; an empty status listed everything.
+fn list_status(status: &str) -> String {
+    if status.is_empty() {
+        return "all".to_string();
+    }
+    let mut word = String::new();
+    for (index, c) in status.chars().enumerate() {
+        if c.is_uppercase() && index > 0 {
+            word.push('-');
+        }
+        word.extend(c.to_lowercase());
+    }
+    word
 }
 
 #[cfg(test)]
@@ -129,6 +150,14 @@ mod tests {
             "near-business --teach-me payments t.near send '0.1 NEAR' to-network near.com to-recipient nearcom:frol.near comment 'Test payment' network-config mainnet send"
         );
         assert_eq!(
+            translated("near-business requests t.near list --status InProgress").unwrap(),
+            "near-business requests t.near list in-progress"
+        );
+        assert_eq!(
+            translated("near-business requests t.near list --status ''").unwrap(),
+            "near-business requests t.near list all"
+        );
+        assert_eq!(
             translated("near-business address-book t.near add Alice alice.near near").unwrap(),
             "near-business address-book t.near add Alice on-network near with-address alice.near"
         );
@@ -142,6 +171,8 @@ mod tests {
             "near-business address-book t.near add Alice on-network near with-address alice.near",
             "near-business address-book t.near add Alice on-network near",
             "near-business payments t.near bulk USDC from-csv a.csv",
+            "near-business requests t.near list approved",
+            "near-business requests t.near view 4",
         ] {
             assert_eq!(translated(line), None, "{line}");
         }

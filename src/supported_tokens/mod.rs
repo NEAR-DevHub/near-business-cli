@@ -74,7 +74,7 @@ fn print_for_deposits(api: &ApiClient) -> color_eyre::eyre::Result<()> {
     ));
     tracing::info!(
         "Next: {}",
-        "near-business deposit <treasury> USDC from-network base".green()
+        "near-business deposit <treasury> token USDC from-network base".green()
     );
     Ok(())
 }

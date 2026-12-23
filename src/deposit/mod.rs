@@ -10,17 +10,14 @@ const NETWORK_NEAR_COM: &str = "near.com";
 
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
 #[interactive_clap(input_context = NearBusinessContext)]
-#[interactive_clap(output_context = DepositAssetContext)]
+#[interactive_clap(output_context = DepositTreasuryContext)]
 pub struct Deposit {
     #[interactive_clap(skip_default_input_arg)]
     /// Treasury (DAO) account ID
     treasury_id: String,
-    #[interactive_clap(skip_default_input_arg)]
-    /// Token to deposit: a symbol (e.g. USDC) or an asset id
-    token: String,
     #[interactive_clap(named_arg)]
-    /// Network the deposit is sent from
-    from_network: DepositNetwork,
+    /// Token to deposit
+    token: DepositToken,
 }
 
 impl Deposit {
@@ -29,8 +26,41 @@ impl Deposit {
     ) -> color_eyre::eyre::Result<Option<String>> {
         crate::config::input_treasury_id(context)
     }
+}
 
-    fn input_token(context: &NearBusinessContext) -> color_eyre::eyre::Result<Option<String>> {
+#[derive(Debug, Clone)]
+pub struct DepositTreasuryContext {
+    config: NearBusinessConfig,
+    treasury_id: String,
+}
+
+impl DepositTreasuryContext {
+    pub fn from_previous_context(
+        previous_context: NearBusinessContext,
+        scope: &<Deposit as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+    ) -> color_eyre::eyre::Result<Self> {
+        crate::config::touch_treasury(&scope.treasury_id);
+        Ok(Self {
+            config: previous_context.config,
+            treasury_id: scope.treasury_id.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, interactive_clap::InteractiveClap)]
+#[interactive_clap(input_context = DepositTreasuryContext)]
+#[interactive_clap(output_context = DepositAssetContext)]
+pub struct DepositToken {
+    #[interactive_clap(skip_default_input_arg)]
+    /// A symbol (e.g. USDC) or an asset id
+    token: String,
+    #[interactive_clap(named_arg)]
+    /// Network the deposit is sent from
+    from_network: DepositNetwork,
+}
+
+impl DepositToken {
+    fn input_token(context: &DepositTreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
         let catalog = ApiClient::new(&context.config).get_deposit_tokens()?;
         let options: Vec<String> = catalog
             .assets
@@ -52,17 +82,17 @@ pub struct DepositAssetContext {
 
 impl DepositAssetContext {
     pub fn from_previous_context(
-        previous_context: NearBusinessContext,
-        scope: &<Deposit as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
+        previous_context: DepositTreasuryContext,
+        scope: &<DepositToken as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
-        crate::config::touch_treasury(&scope.treasury_id);
+        let treasury_id = previous_context.treasury_id.clone();
         let api = ApiClient::new(&previous_context.config);
 
-        let treasury_config = api.get_treasury_config(&scope.treasury_id)?;
+        let treasury_config = api.get_treasury_config(&treasury_id)?;
         if !treasury_config.is_confidential {
             return Err(color_eyre::eyre::eyre!(
                 "{} is not a confidential treasury. Near Business supports confidential treasuries only.",
-                scope.treasury_id
+                treasury_id
             ));
         }
 
@@ -75,7 +105,7 @@ impl DepositAssetContext {
 
         Ok(Self {
             config: previous_context.config,
-            treasury_id: scope.treasury_id.clone(),
+            treasury_id: treasury_id.clone(),
             asset,
         })
     }

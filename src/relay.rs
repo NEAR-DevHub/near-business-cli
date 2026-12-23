@@ -33,7 +33,7 @@ pub fn build_relay_callback(
             before_relay()?;
         }
 
-        tracing::info!("Relaying delegate action to Near Business...");
+        tracing::info!("Sending to Near Business...");
 
         let api = ApiClient::new(&config);
         let mut relay_body = serde_json::json!({
@@ -92,15 +92,15 @@ fn report(
     let requests_url = format!("{}/{}/requests", crate::config::APP_BASE_URL, treasury_id);
     match reply {
         RelayReply::Succeeded { proposal_ids } => {
-            out!(
-                "{} Delegate action relayed successfully!",
-                "✓".green().bold()
-            );
-            match voted_on.or(proposal_ids.last().copied()) {
-                Some(id) => {
-                    out!("View proposal: {}", format!("{requests_url}/{id}").cyan());
-                }
-                None => out!("View treasury: {}", requests_url.cyan()),
+            let request = voted_on.or(proposal_ids.last().copied());
+            match (voted_on, request) {
+                (Some(id), _) => out!("{} Vote sent on request #{id}", "✓".green().bold()),
+                (None, Some(id)) => out!("{} Request #{id} created", "✓".green().bold()),
+                (None, None) => out!("{} Request created", "✓".green().bold()),
+            }
+            match request {
+                Some(id) => out!("View request: {}", format!("{requests_url}/{id}").cyan()),
+                None => out!("View requests: {}", requests_url.cyan()),
             }
             Ok(())
         }

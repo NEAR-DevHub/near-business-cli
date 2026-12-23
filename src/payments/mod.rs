@@ -62,13 +62,13 @@ impl From<PaymentsTreasuryContext> for TreasuryContext {
 #[strum_discriminants(derive(EnumMessage, EnumIter))]
 /// Select payment action
 pub enum PaymentsCommand {
-    #[strum_discriminants(strum(message = "send     -   Create a payment proposal"))]
-    /// Create a payment proposal
+    #[strum_discriminants(strum(message = "send     -   Create a payment request"))]
+    /// Create a payment request
     Send(PaymentSend),
     #[strum_discriminants(strum(
-        message = "bulk     -   Pay many recipients with one proposal, from a CSV file"
+        message = "bulk     -   Pay many recipients with one request, from a CSV file"
     ))]
-    /// Pay many recipients with one proposal, from a CSV file
+    /// Pay many recipients with one request, from a CSV file
     Bulk(self::bulk::BulkPayment),
 }
 
@@ -467,7 +467,7 @@ pub struct PaymentCommentContext {
 }
 
 impl PaymentCommentContext {
-    #[tracing::instrument(name = "Building payment proposal ...", skip_all)]
+    #[tracing::instrument(name = "Building payment request ...", skip_all)]
     pub fn from_previous_context(
         previous_context: PaymentToRecipientContext,
         scope: &<PaymentComment as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,

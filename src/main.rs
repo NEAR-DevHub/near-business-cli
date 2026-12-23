@@ -88,50 +88,54 @@ impl From<CmdContext> for NearBusinessContext {
 #[interactive_clap(disable_back)]
 /// What would you like to do? (use arrow keys to select, Enter to confirm)
 pub enum Command {
-    #[strum_discriminants(strum(message = "treasury       -   Manage treasuries (list, info)"))]
+    #[strum_discriminants(strum(message = "treasury         -   Manage treasuries (list, info)"))]
     /// Manage treasuries
     Treasury(self::treasury::Treasury),
-    #[strum_discriminants(strum(message = "assets         -   View treasury assets and balances"))]
+    #[strum_discriminants(strum(
+        message = "assets           -   View treasury assets and balances"
+    ))]
     /// View treasury assets and balances
     Assets(self::assets::Assets),
     #[strum_discriminants(strum(
-        message = "requests       -   View and manage proposals/requests"
+        message = "requests         -   View, approve and reject requests"
     ))]
-    /// View and manage proposals/requests
+    /// View, approve and reject requests
     Requests(self::requests::Requests),
     #[strum_discriminants(strum(
-        message = "payments       -   Create single and bulk payment proposals"
+        message = "payments         -   Create single and bulk payment requests"
     ))]
-    /// Create single and bulk payment proposals
+    /// Create single and bulk payment requests
     Payments(self::payments::Payments),
     #[strum_discriminants(strum(
-        message = "swap           -   Quote and request swaps and limit orders"
+        message = "swap             -   Show prices, and request swaps and limit orders"
     ))]
-    /// Quote and request swaps and limit orders
+    /// Show prices, and request swaps and limit orders
     Swap(self::swap::Swap),
-    #[strum_discriminants(strum(message = "deposit        -   Get a deposit address"))]
+    #[strum_discriminants(strum(message = "deposit          -   Get a deposit address"))]
     /// Get a deposit address
     Deposit(self::deposit::Deposit),
     #[strum_discriminants(strum(
-        message = "supported-tokens - List tokens and networks for deposits, payments and swaps"
+        message = "supported-tokens -   List tokens and networks for deposits, payments and swaps"
     ))]
     /// List tokens and networks for deposits, payments and swaps
     SupportedTokens(self::supported_tokens::SupportedTokens),
-    #[strum_discriminants(strum(message = "address-book   -   Manage address book"))]
+    #[strum_discriminants(strum(message = "address-book     -   Manage address book"))]
     /// Manage address book
     AddressBook(self::address_book::AddressBook),
-    #[strum_discriminants(strum(message = "members        -   View treasury members"))]
+    #[strum_discriminants(strum(message = "members          -   View treasury members"))]
     /// View treasury members
     Members(self::members::Members),
-    #[strum_discriminants(strum(message = "activity       -   View recent transaction activity"))]
+    #[strum_discriminants(strum(
+        message = "activity         -   View recent transaction activity"
+    ))]
     /// View recent transaction activity
     Activity(self::assets::Activity),
     #[strum_discriminants(strum(
-        message = "export-history -   Save the transaction history to a CSV, JSON or XLSX file"
+        message = "export-history   -   Save the transaction history to a CSV, JSON or XLSX file"
     ))]
     /// Save the transaction history to a CSV, JSON or XLSX file
     ExportHistory(self::export_history::ExportHistory),
-    #[strum_discriminants(strum(message = "auth           -   Login, logout, and account info"))]
+    #[strum_discriminants(strum(message = "auth             -   Login, logout, and account info"))]
     /// Login, logout, and account info
     Auth(self::auth::Auth),
 }

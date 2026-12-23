@@ -53,20 +53,20 @@ impl From<RequestsTreasuryContext> for TreasuryContext {
 #[strum_discriminants(derive(EnumMessage, EnumIter))]
 /// Select requests action
 pub enum RequestsCommand {
-    #[strum_discriminants(strum(message = "list     -   List proposals"))]
-    /// List proposals
+    #[strum_discriminants(strum(message = "list     -   List requests"))]
+    /// List requests
     List(RequestsList),
-    #[strum_discriminants(strum(message = "view     -   View proposal details"))]
-    /// View proposal details
+    #[strum_discriminants(strum(message = "view     -   View request details"))]
+    /// View request details
     View(RequestsView),
-    #[strum_discriminants(strum(message = "pending  -   List pending (in-progress) proposals"))]
-    /// List pending proposals
+    #[strum_discriminants(strum(message = "pending  -   List requests waiting for votes"))]
+    /// List requests waiting for votes
     Pending(RequestsPending),
-    #[strum_discriminants(strum(message = "approve  -   Approve a proposal"))]
-    /// Approve a proposal
+    #[strum_discriminants(strum(message = "approve  -   Approve a request"))]
+    /// Approve a request
     Approve(RequestsApprove),
-    #[strum_discriminants(strum(message = "reject   -   Reject a proposal"))]
-    /// Reject a proposal
+    #[strum_discriminants(strum(message = "reject   -   Reject a request"))]
+    /// Reject a request
     Reject(RequestsReject),
 }
 
@@ -120,7 +120,7 @@ impl RequestsList {
 pub struct RequestsListContext;
 
 impl RequestsListContext {
-    #[tracing::instrument(name = "Listing proposals ...", skip_all)]
+    #[tracing::instrument(name = "Listing requests ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         scope: &<RequestsList as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
@@ -131,13 +131,13 @@ impl RequestsListContext {
         let result = api.list_proposals(treasury_id, status_filter(&scope.status)?)?;
 
         if result.proposals.is_empty() {
-            tracing::info!("{}", "No proposals found.".dimmed());
+            tracing::info!("{}", "No requests found.".dimmed());
             return Ok(Self);
         }
 
         tracing::info!(
             "{}",
-            format!("{} proposals for {}", result.total, treasury_id)
+            format!("{} requests for {}", result.total, treasury_id)
                 .cyan()
                 .bold()
         );
@@ -154,7 +154,7 @@ impl RequestsListContext {
 #[interactive_clap(input_context = TreasuryContext)]
 #[interactive_clap(output_context = RequestsViewContext)]
 pub struct RequestsView {
-    /// Proposal ID
+    /// Request ID
     proposal_id: u64,
 }
 
@@ -162,7 +162,7 @@ pub struct RequestsView {
 pub struct RequestsViewContext;
 
 impl RequestsViewContext {
-    #[tracing::instrument(name = "Viewing proposal ...", skip_all)]
+    #[tracing::instrument(name = "Viewing request ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         scope: &<RequestsView as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
@@ -171,7 +171,7 @@ impl RequestsViewContext {
         let api = ApiClient::new(&previous_context.config);
         let proposal = api.get_proposal(treasury_id, scope.proposal_id)?;
 
-        out!("{}", format!("Proposal #{}", proposal.id).cyan().bold());
+        out!("{}", format!("Request #{}", proposal.id).cyan().bold());
         let period = treasury_period(&api, treasury_id);
         out!(
             "Status:      {}",
@@ -261,7 +261,7 @@ pub struct RequestsPending {}
 pub struct RequestsPendingContext;
 
 impl RequestsPendingContext {
-    #[tracing::instrument(name = "Listing pending proposals ...", skip_all)]
+    #[tracing::instrument(name = "Listing pending requests ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         _scope: &<RequestsPending as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
@@ -271,15 +271,13 @@ impl RequestsPendingContext {
         let result = api.list_proposals(treasury_id, Some("InProgress"))?;
 
         if result.proposals.is_empty() {
-            tracing::info!("{}", "No pending proposals.".green());
+            tracing::info!("{}", "No pending requests.".green());
             return Ok(Self);
         }
 
         tracing::info!(
             "{}",
-            format!("{} pending proposals", result.total)
-                .yellow()
-                .bold()
+            format!("{} pending requests", result.total).yellow().bold()
         );
 
         print_proposals_table(&api, treasury_id, &result.proposals);
@@ -295,7 +293,7 @@ impl RequestsPendingContext {
 #[interactive_clap(output_context = RequestsApproveContext)]
 pub struct RequestsApprove {
     #[interactive_clap(skip_default_input_arg)]
-    /// Proposal ID to approve
+    /// Request ID to approve
     proposal_id: u64,
     #[interactive_clap(named_arg)]
     /// Select network
@@ -319,7 +317,7 @@ pub struct RequestsApproveContext {
 }
 
 impl RequestsApproveContext {
-    #[tracing::instrument(name = "Approving proposal ...", skip_all)]
+    #[tracing::instrument(name = "Approving request ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         scope: &<RequestsApprove as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
@@ -341,7 +339,7 @@ impl RequestsApproveContext {
         ensure_votable(&api, treasury_id, &proposal)?;
 
         tracing::info!(
-            "{} proposal #{} on {}...",
+            "{} request #{} on {}...",
             "Approving".cyan(),
             scope.proposal_id,
             treasury_id
@@ -380,7 +378,7 @@ impl From<RequestsApproveContext> for near_cli_rs::commands::ActionContext {
 #[interactive_clap(output_context = RequestsRejectContext)]
 pub struct RequestsReject {
     #[interactive_clap(skip_default_input_arg)]
-    /// Proposal ID to reject
+    /// Request ID to reject
     proposal_id: u64,
     #[interactive_clap(named_arg)]
     /// Select network
@@ -404,7 +402,7 @@ pub struct RequestsRejectContext {
 }
 
 impl RequestsRejectContext {
-    #[tracing::instrument(name = "Rejecting proposal ...", skip_all)]
+    #[tracing::instrument(name = "Rejecting request ...", skip_all)]
     pub fn from_previous_context(
         previous_context: TreasuryContext,
         scope: &<RequestsReject as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
@@ -426,7 +424,7 @@ impl RequestsRejectContext {
         ensure_votable(&api, treasury_id, &proposal)?;
 
         tracing::info!(
-            "{} proposal #{} on {}...",
+            "{} request #{} on {}...",
             "Rejecting".cyan(),
             scope.proposal_id,
             treasury_id
@@ -554,7 +552,7 @@ fn input_pending_proposal_id(
 
     if result.proposals.is_empty() {
         return Err(color_eyre::eyre::eyre!(
-            "No pending proposals to {} on {}.",
+            "No pending requests to {} on {}.",
             action,
             context.treasury_id
         ));
@@ -563,7 +561,7 @@ fn input_pending_proposal_id(
     tracing::info!(
         "{}",
         format!(
-            "{} pending proposals on {}",
+            "{} pending requests on {}",
             result.total, context.treasury_id
         )
         .cyan()
@@ -585,7 +583,7 @@ fn input_pending_proposal_id(
         .collect();
 
     let selection =
-        inquire::Select::new(&format!("Select proposal to {action}:"), options.clone()).prompt()?;
+        inquire::Select::new(&format!("Select request to {action}:"), options.clone()).prompt()?;
     let index = options.iter().position(|o| o == &selection).unwrap();
     Ok(Some(result.proposals[index].id))
 }
