@@ -172,9 +172,10 @@ impl PaymentTokenContext {
         let treasury_id = &previous_context.treasury_id;
         let config = &previous_context.config;
 
-        let account_id = config.account_id.as_deref().ok_or_else(|| {
-            color_eyre::eyre::eyre!("Not logged in. Run `near-business auth login` first.")
-        })?;
+        let account_id = config
+            .account_id
+            .as_deref()
+            .ok_or_else(|| color_eyre::eyre::eyre!(crate::config::NOT_SIGNED_IN))?;
 
         let signer_id: near_primitives::types::AccountId = account_id
             .parse()
@@ -316,11 +317,20 @@ impl PaymentToRecipientContext {
 #[interactive_clap(input_context = PaymentToRecipientContext)]
 #[interactive_clap(output_context = PaymentCommentContext)]
 pub struct PaymentComment {
-    /// Comment for approvers:
+    #[interactive_clap(skip_default_input_arg)]
+    /// A short note approvers see, e.g. 'Invoice 1042'
     text: String,
     #[interactive_clap(named_arg)]
     /// Select network
     network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
+}
+
+impl PaymentComment {
+    fn input_text(
+        _context: &PaymentToRecipientContext,
+    ) -> color_eyre::eyre::Result<Option<String>> {
+        crate::payments::prompt_comment()
+    }
 }
 
 /// Where a payment is delivered.
@@ -428,6 +438,11 @@ pub(crate) fn split_amount(input: &str) -> color_eyre::eyre::Result<(&str, &str)
                 "'{input}' needs an amount and its token, for example '10 NEAR'"
             )
         })
+}
+
+/// Asks for the comment approvers see.
+pub(crate) fn prompt_comment() -> color_eyre::eyre::Result<Option<String>> {
+    Ok(Some(inquire::Text::new("Comment for approvers:").prompt()?))
 }
 
 /// Asks how much of the picked token; returns `<amount> <token>`.

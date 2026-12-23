@@ -147,9 +147,17 @@ fn main() -> color_eyre::eyre::Result<()> {
     let display_env_section = false;
     #[cfg(debug_assertions)]
     let display_env_section = true;
-    color_eyre::config::HookBuilder::default()
+    // Scripts read the message only: no colors or source locations.
+    let terminal = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let hook = color_eyre::config::HookBuilder::default()
         .display_env_section(display_env_section)
-        .install()?;
+        .display_location_section(terminal);
+    if terminal {
+        hook
+    } else {
+        hook.theme(color_eyre::config::Theme::new())
+    }
+    .install()?;
 
     let config = config::NearBusinessConfig::load()?;
     let near_config = near_cli_rs::config::Config::get_config_toml()?;

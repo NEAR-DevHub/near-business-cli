@@ -10,6 +10,9 @@ pub const APP_BASE_URL: &str = "https://business.near.com";
 /// Near Business backend API.
 pub const API_BASE_URL: &str = "https://api.business.near.com";
 
+/// What to do when no account is signed in.
+pub const NOT_SIGNED_IN: &str = "Not signed in. Sign in with `near-business auth login <account-id> sign-with-access-key-file <key-file>`.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NearBusinessConfig {
     pub api_base: String,
@@ -69,9 +72,10 @@ impl NearBusinessConfig {
     }
 
     pub fn require_auth(&self) -> Result<(&str, &str)> {
-        let token = self.auth_token.as_deref().ok_or_else(|| {
-            color_eyre::eyre::eyre!("Not logged in. Run `near-business auth login` first.")
-        })?;
+        let token = self
+            .auth_token
+            .as_deref()
+            .ok_or_else(|| color_eyre::eyre::eyre!(crate::config::NOT_SIGNED_IN))?;
         let account = self
             .account_id
             .as_deref()

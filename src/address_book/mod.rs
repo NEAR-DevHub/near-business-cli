@@ -325,7 +325,13 @@ impl AddressBookRemoveContext {
         let id: uuid::Uuid = scope
             .entry_id
             .parse()
-            .map_err(|e| color_eyre::eyre::eyre!("Invalid UUID: {}", e))?;
+            .map_err(|_| {
+                color_eyre::eyre::eyre!(
+                    "'{}' is not an entry ID. See the ID column of `near-business address-book {} list`.",
+                    scope.entry_id,
+                    previous_context.treasury_id
+                )
+            })?;
 
         api.delete_address_book_entries(vec![id])?;
 

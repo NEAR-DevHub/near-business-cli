@@ -82,11 +82,20 @@ impl From<BulkTokenContext> for PaymentTokenContext {
 #[interactive_clap(input_context = PaymentTokenContext)]
 #[interactive_clap(output_context = BulkFromCsvContext)]
 pub struct BulkFromCsv {
-    /// CSV file with `recipient,amount` rows:
+    #[interactive_clap(skip_default_input_arg)]
+    /// Path of a CSV file with `recipient,amount` rows
     path: String,
     #[interactive_clap(named_arg)]
     /// Network all recipients are paid on
     to_network: BulkToNetwork,
+}
+
+impl BulkFromCsv {
+    fn input_path(_context: &PaymentTokenContext) -> color_eyre::eyre::Result<Option<String>> {
+        Ok(Some(
+            inquire::Text::new("CSV file with recipient,amount rows:").prompt()?,
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -254,11 +263,18 @@ impl BulkToNetworkContext {
 #[interactive_clap(input_context = BulkToNetworkContext)]
 #[interactive_clap(output_context = BulkCommentContext)]
 pub struct BulkComment {
-    /// Comment for approvers:
+    #[interactive_clap(skip_default_input_arg)]
+    /// A short note approvers see, e.g. 'Invoice 1042'
     text: String,
     #[interactive_clap(named_arg)]
     /// Select network
     network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
+}
+
+impl BulkComment {
+    fn input_text(_context: &BulkToNetworkContext) -> color_eyre::eyre::Result<Option<String>> {
+        crate::payments::prompt_comment()
+    }
 }
 
 #[derive(Clone)]

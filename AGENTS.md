@@ -20,11 +20,13 @@ near-business swap acme.sputnik-dao.near place-limit-order sell '10 NEAR' to-rec
 Rules for every new command:
 
 1. **Amounts carry their token**: `'10 NEAR'`, never `10`. Reject a bare number.
-2. **Every value after the first has a name in front of it.** Use a `named_arg` struct per value (`at-price 2.5`, `to-network base`, `comment 'Payroll'`), not several positional fields in one struct. Avoid catch-all names such as `details`.
+2. **Every value after the first has a name in front of it.** Use a `named_arg` struct per value (`at-price 2.5`, `to-network base`, `token USDC`, `comment 'Payroll'`), not several positional fields in one struct. Avoid catch-all names such as `details`. A verb with one value, like `view 42` or `list approved`, needs no extra name.
 3. **Durations and percentages carry their unit**: `'7 days'`, `0.5%`. Reject a bare number.
 4. **Names say what happens, without jargon**: `place-limit-order`, not `limit`; `at-current-price`, not `market`.
 5. **Networks go by name**: `base`, not a bridge asset id.
-6. **Errors show the right form**: `'10' needs an amount and its token, for example '10 NEAR'`.
+6. **Say "request"**, as the web app does, not "proposal" or "delegate action".
+7. **Results go to standard output** (the `out!` macro); progress, warnings and errors go to standard error (`tracing`).
+8. **Errors show the right form**: `'10' needs an amount and its token, for example '10 NEAR'`.
 
 Before opening a PR, read the printed "Your console command: …" line on its own. If any value needs explaining, rename or label it.
 

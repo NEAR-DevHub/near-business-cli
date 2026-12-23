@@ -327,9 +327,7 @@ impl RequestsApproveContext {
             .config
             .account_id
             .as_deref()
-            .ok_or_else(|| {
-                color_eyre::eyre::eyre!("Not logged in. Run `near-business auth login` first.")
-            })?;
+            .ok_or_else(|| color_eyre::eyre::eyre!(crate::config::NOT_SIGNED_IN))?;
         let signer_id: near_primitives::types::AccountId = account_id
             .parse()
             .map_err(|e| color_eyre::eyre::eyre!("Invalid account ID: {}", e))?;
@@ -412,9 +410,7 @@ impl RequestsRejectContext {
             .config
             .account_id
             .as_deref()
-            .ok_or_else(|| {
-                color_eyre::eyre::eyre!("Not logged in. Run `near-business auth login` first.")
-            })?;
+            .ok_or_else(|| color_eyre::eyre::eyre!(crate::config::NOT_SIGNED_IN))?;
         let signer_id: near_primitives::types::AccountId = account_id
             .parse()
             .map_err(|e| color_eyre::eyre::eyre!("Invalid account ID: {}", e))?;

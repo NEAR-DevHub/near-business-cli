@@ -717,7 +717,7 @@ fn parse_price(input: &str, pair: &SwapPair) -> color_eyre::eyre::Result<Decimal
 
 fn print_current_price(order: SwapOrder) -> color_eyre::eyre::Result<SwapOrder> {
     let amounts = order.dry_quote(DEFAULT_SLIPPAGE_BPS)?;
-    out!("{}", "Swap at the current price".bold());
+    out!("{}", "Current price (nothing was requested)".bold());
     order.pair.print_quote(&amounts, order.amount_side);
     Ok(order)
 }
@@ -787,11 +787,18 @@ impl MaxPriceDeviationContext {
 #[interactive_clap(input_context = MaxPriceDeviationContext)]
 #[interactive_clap(output_context = CurrentPriceCommentContext)]
 pub struct CurrentPriceComment {
-    /// Comment for approvers:
+    #[interactive_clap(skip_default_input_arg)]
+    /// A short note approvers see, e.g. 'Invoice 1042'
     text: String,
     #[interactive_clap(named_arg)]
     /// Select network
     network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
+}
+
+impl CurrentPriceComment {
+    fn input_text(_context: &MaxPriceDeviationContext) -> color_eyre::eyre::Result<Option<String>> {
+        crate::payments::prompt_comment()
+    }
 }
 
 #[derive(Clone)]
@@ -970,11 +977,18 @@ impl AtPriceContext {
 #[interactive_clap(input_context = OrderExpirationContext)]
 #[interactive_clap(output_context = LimitOrderCommentContext)]
 pub struct LimitOrderComment {
-    /// Comment for approvers:
+    #[interactive_clap(skip_default_input_arg)]
+    /// A short note approvers see, e.g. 'Invoice 1042'
     text: String,
     #[interactive_clap(named_arg)]
     /// Select network
     network_config: near_cli_rs::network_for_transaction::NetworkForTransactionArgs,
+}
+
+impl LimitOrderComment {
+    fn input_text(_context: &OrderExpirationContext) -> color_eyre::eyre::Result<Option<String>> {
+        crate::payments::prompt_comment()
+    }
 }
 
 #[derive(Clone)]

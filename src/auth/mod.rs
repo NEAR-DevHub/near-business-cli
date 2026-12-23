@@ -367,9 +367,7 @@ impl WhoamiContext {
         let api = ApiClient::new(&previous_context.config);
         let sign_in = "near-business auth login <account-id> sign-with-access-key-file <key-file>";
         let Some(account) = previous_context.config.account_id.as_deref() else {
-            return Err(color_eyre::eyre::eyre!(
-                "Not signed in. Sign in with `{sign_in}`."
-            ));
+            return Err(color_eyre::eyre::eyre!(crate::config::NOT_SIGNED_IN));
         };
         let me = match api.get_me() {
             Ok(me) => me,

@@ -81,7 +81,7 @@ After a request:
 
 - **Check the exit code.** `0` means it worked. Results (tables, details, addresses, the link to a new request) go to standard output; progress, warnings and errors go to standard error. `auth whoami` exits with an error when the account is not signed in or its session has expired, so a script can check it before anything else.
 - **Never blindly retry.** `Relay failed, nothing was changed` is safe to retry once the reason is fixed. `Result unknown` is not: look in `requests <treasury> pending` first, or the same request could be created twice.
-- **Give the user the link.** Every new request prints `View proposal: <url>`. Say that nothing moves until enough members approve it.
+- **Give the user the link.** Every new request prints `Request #N created` and `View request: <url>`. Say that nothing moves until enough members approve it.
 
 Before a vote, run `requests <treasury> view <request-id>`. For a confidential request, signed-in members see what it pays or swaps: amounts, tokens, recipients and the requestor's comment. Near Business provides these details, since on chain the request only signs a hash. If they show as hidden, the account is not a member: have the user check the request in the web app. `approve` and `reject` print the same details before signing.
 
@@ -114,7 +114,7 @@ near-business members <treasury>
 near-business activity <treasury>
 near-business address-book <treasury> list
 near-business requests <treasury> pending
-near-business requests <treasury> list --status InProgress   # or Approved, Rejected, Expired, Failed
+near-business requests <treasury> list in-progress   # or approved, rejected, expired, failed, all
 near-business requests <treasury> view <request-id>
 ```
 
@@ -158,7 +158,7 @@ Commands that change the treasury do not move funds directly. They create a requ
 network-config mainnet sign-with-access-key-file <key-file> send
 ```
 
-The CLI builds the DAO proposal itself and Near Business relays it and pays the gas, so there is no gas or deposit to choose. Use exactly this tail. Other options NEAR CLI offers at that point, like `submit-as-dao-proposal` or `sign-later`, do not apply.
+The CLI builds the request itself and Near Business relays it and pays the gas, so there is no gas or deposit to choose. Use exactly this tail. Other options NEAR CLI offers at that point (`submit-as-dao-proposal`, `sign-later`, `save-to-file`, `display`, `sign-with-mpc`) do not apply.
 
 Pay someone:
 
@@ -217,7 +217,7 @@ near-business swap <treasury> place-limit-order sell '10 NEAR' to-receive USDC@n
 ```
 
 - `at-price`: the price of one token in the stablecoin of the pair, whichever side it is on: here, 1 NEAR = 2.5 USDC. Without a stablecoin, or with two, it is what one received token costs in the sold one. You can name the token to be sure, e.g. `at-price '2.5 USDC'`; the CLI rejects the wrong one.
-- `with-order-expiration`: from `'1 hour'` to `'30 days'`, counted from now and not from the approval.
+- `with-order-expiration`: from `'1 hour'` to `'30 days'` (hours, days or weeks), counted from now and not from the approval.
 
 See the current price without creating a request:
 
@@ -231,9 +231,11 @@ In all three commands:
 - To set the amount you receive instead, write `receive '25 USDC@near' by-selling NEAR` in place of `sell '10 NEAR' to-receive USDC@near`.
 - A token to receive needs its network when it exists on several, e.g. `USDC@near`. `BTC` alone is enough. `supported-tokens for-swaps` lists them all.
 
-On success the CLI prints `Delegate action relayed successfully!` and a `View proposal: <url>` link to the new request.
+On success the CLI prints `Request #N created` and a `View request: <url>` link.
 
-Vote:
+Before signing, the CLI checks that the request is the one reviewed: the intent behind it must transfer exactly the quoted amount to the quoted address, and a swap's firm quote must be no worse than the price shown. If the price moved past the limit in the meantime, nothing is signed: run the command again to see the new price.
+
+Vote (the CLI first prints what the request does, and refuses requests that can no longer pass):
 
 ```sh
 near-business requests <treasury> approve <request-id> network-config mainnet sign-with-access-key-file <key-file> send
@@ -242,7 +244,7 @@ near-business requests <treasury> reject <request-id> network-config mainnet sig
 
 ### Commands from version 0.2.5 and older
 
-`payments <treasury> send <token> details <amount> …` and `address-book <treasury> add <name> <address> <network>` still work. They print a warning with the current form; switch to it. Old commands that pay from a public balance (`NEAR@near`, `USDT@ft`) are refused: public balances are managed in the web app.
+`payments <treasury> send <token> details <amount> …`, `address-book <treasury> add <name> <address> <network>` and `requests <treasury> list --status <Status>` still work. They print a warning with the current form; switch to it. Old commands that pay from a public balance (`NEAR@near`, `USDT@ft`) are refused: public balances are managed in the web app.
 
 ### Troubleshooting
 
@@ -250,7 +252,8 @@ near-business requests <treasury> reject <request-id> network-config mainnet sig
 - `Result unknown: the transaction may still go through`: do not repeat the command, or the same request could be created twice. Wait a few minutes and look for it with `near-business requests <treasury> pending`.
 - `Relay failed, nothing was changed`: it is safe to try again once the reason is fixed.
 - `Not logged in`: run `near-business auth login` again.
-- Add `--teach-me` before the command (`near-business --teach-me assets <treasury>`) for verbose output.
+- Add `--teach-me` before the command (`near-business --teach-me assets <treasury>`) for verbose output. It mixes extra output into standard output, so don't use it in scripts that read the results.
+- `Request #N is expired: it can no longer be voted on`: the request's voting period, or the quote or order it pays for, ran out. It needs to be made again.
 
 ## Releasing
 
