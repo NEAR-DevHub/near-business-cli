@@ -47,7 +47,7 @@ You can stop after any part of a command in a terminal, and the CLI asks for the
 |---|---|
 | See my treasuries | `near-business treasury list` |
 | See balances | `near-business assets <treasury>` |
-| See what waits for my vote | `near-business requests <treasury> pending` |
+| See what waits for my vote | `near-business requests <treasury> pending` (confidential requests are summarized, e.g. "Pay 5 USDC to …") |
 | Look at a request, then vote | `near-business requests <treasury> view 42`, then `approve 42` or `reject 42` |
 | Pay someone | `near-business payments <treasury> send '5 USDC' to-network base to-recipient 0x...` |
 | Pay a list of people | `near-business payments <treasury> bulk USDC from-csv payroll.csv to-network near.com` |
@@ -81,7 +81,7 @@ After a request:
 - **Never blindly retry.** `Relay failed, nothing was changed` is safe to retry once the reason is fixed. `Result unknown` is not: look in `requests <treasury> pending` first, or the same request could be created twice.
 - **Give the user the link.** Every new request prints `View proposal: <url>`. Say that nothing moves until enough members approve it.
 
-Before a vote, run `requests <treasury> view <request-id>`. Confidential requests show no amounts or recipients there, so have the user check the details in the web app.
+Before a vote, run `requests <treasury> view <request-id>`. For a confidential request, signed-in members see what it pays or swaps: amounts, tokens, recipients and the requestor's comment. Near Business provides these details, since on chain the request only signs a hash. If they show as hidden, the account is not a member: have the user check the request in the web app. `approve` and `reject` print the same details before signing.
 
 ### Look up tokens and networks
 

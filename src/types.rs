@@ -135,6 +135,17 @@ pub struct Proposal {
     pub votes: HashMap<String, Vote>,
     #[serde(default)]
     pub submission_time: String,
+    /// What a confidential request pays or swaps. Sent only to signed-in
+    /// treasury members; read by `requests::details`.
+    #[serde(default)]
+    pub confidential_metadata: Option<serde_json::Value>,
+    /// After approval, what came of the 1Click swap or payment it funded,
+    /// e.g. `SUCCESS`.
+    #[serde(default)]
+    pub swap_status: Option<String>,
+    /// The limit order a request funds.
+    #[serde(default)]
+    pub order: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

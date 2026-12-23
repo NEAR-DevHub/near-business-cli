@@ -1,3 +1,5 @@
+mod details;
+
 use crate::api::ApiClient;
 use crate::config::{NearBusinessContext, TreasuryContext};
 use crate::types::ProposalStatus;
@@ -131,7 +133,7 @@ impl RequestsListContext {
                 .bold()
         );
 
-        print_proposals_table(&result.proposals);
+        print_proposals_table(&api, treasury_id, &result.proposals);
 
         Ok(Self)
     }
@@ -168,6 +170,8 @@ impl RequestsViewContext {
             "Submitted:   {}",
             format_submission_time(&proposal.submission_time)
         );
+
+        print_details(&api, treasury_id, &proposal);
 
         tracing::info!("{}", "Kind:".bold());
         tracing::info!(
@@ -262,7 +266,7 @@ impl RequestsPendingContext {
                 .bold()
         );
 
-        print_proposals_table(&result.proposals);
+        print_proposals_table(&api, treasury_id, &result.proposals);
 
         Ok(Self)
     }
@@ -325,6 +329,7 @@ impl RequestsApproveContext {
             scope.proposal_id,
             treasury_id
         );
+        print_details(&api, treasury_id, &proposal);
 
         Ok(Self {
             global_context: previous_context.global_context,
@@ -408,6 +413,7 @@ impl RequestsRejectContext {
             scope.proposal_id,
             treasury_id
         );
+        print_details(&api, treasury_id, &proposal);
 
         Ok(Self {
             global_context: previous_context.global_context,
@@ -545,12 +551,19 @@ fn input_pending_proposal_id(
         .cyan()
         .bold()
     );
-    print_proposals_table(&result.proposals);
+    print_proposals_table(&api, &context.treasury_id, &result.proposals);
 
+    let names = list_names(&api, &result.proposals);
     let options: Vec<String> = result
         .proposals
         .iter()
-        .map(|p| format!("#{} — {}", p.id, truncate_chars(&p.description, 60)))
+        .map(|p| {
+            format!(
+                "#{} — {}",
+                p.id,
+                truncate_chars(&request_summary(p, &context.treasury_id, &names), 60)
+            )
+        })
         .collect();
 
     let selection =
@@ -569,13 +582,56 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{truncated}...")
 }
 
-fn print_proposals_table(proposals: &[crate::types::Proposal]) {
+/// Prints what a confidential request pays or swaps, when it is one.
+fn print_details(api: &ApiClient, treasury_id: &str, proposal: &crate::types::Proposal) {
+    if !details::is_confidential(proposal) {
+        return;
+    }
+    let names = details::AssetNames::load(api);
+    let Some(decoded) = details::decode(proposal, treasury_id, &names) else {
+        return;
+    };
+    let url = format!(
+        "{}/{treasury_id}/requests/{}",
+        crate::config::APP_BASE_URL,
+        proposal.id
+    );
+    tracing::info!(
+        "{}",
+        "Confidential details (from Near Business; on chain the request only signs a hash):".bold()
+    );
+    for line in details::lines(&decoded, &url) {
+        tracing::info!("{line}");
+    }
+}
+
+/// Asset names, loaded only when a list holds a confidential request.
+fn list_names(api: &ApiClient, proposals: &[crate::types::Proposal]) -> details::AssetNames {
+    if proposals.iter().any(details::is_confidential) {
+        details::AssetNames::load(api)
+    } else {
+        details::AssetNames::default()
+    }
+}
+
+/// The decoded details of a confidential request, else its description.
+fn request_summary(
+    proposal: &crate::types::Proposal,
+    treasury_id: &str,
+    names: &details::AssetNames,
+) -> String {
+    details::decode(proposal, treasury_id, names)
+        .map_or_else(|| proposal.description.clone(), |d| details::summary(&d))
+}
+
+fn print_proposals_table(api: &ApiClient, treasury_id: &str, proposals: &[crate::types::Proposal]) {
+    let names = list_names(api, proposals);
     let mut table = prettytable::Table::new();
     table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
     table.set_titles(prettytable::row![bFc => "ID", "Status", "Proposer", "Description", "Votes"]);
 
     for p in proposals {
-        let desc = truncate_chars(&p.description, 50);
+        let desc = truncate_chars(&request_summary(p, treasury_id, &names), 50);
 
         let vote_summary = if p.votes.is_empty() {
             "-".to_string()
