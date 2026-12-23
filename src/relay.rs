@@ -52,7 +52,15 @@ pub fn build_relay_callback(
             RelayReply::Pending { submission_id } => await_submission(&api, &submission_id),
             reply => reply,
         };
-        report(reply, &treasury_id, proposal_id)
+        let result = report(reply, &treasury_id, proposal_id);
+        // A bulk payment's credit is used before the relay: say so if the
+        // request was then not created.
+        match (&before_relay, result) {
+            (Some(_), Err(e)) if e.to_string().starts_with("Relay failed") => {
+                Err(e.wrap_err("The bulk payment credit for this attempt was already used."))
+            }
+            (_, result) => result,
+        }
     })
 }
 

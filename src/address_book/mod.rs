@@ -152,15 +152,14 @@ pub struct AddressBookNetwork {
 }
 
 impl AddressBookNetwork {
-    fn input_network(_context: &AddressBookAddContext) -> color_eyre::eyre::Result<Option<String>> {
-        let options = vec!["near", "near.com", "ethereum", "bitcoin", "solana", "other"];
+    fn input_network(context: &AddressBookAddContext) -> color_eyre::eyre::Result<Option<String>> {
+        let chains = ApiClient::new(&context.context.config).get_chains()?;
+        let options: Vec<String> = chains
+            .iter()
+            .map(|(key, name)| format!("{key} — {name}"))
+            .collect();
         let selection = inquire::Select::new("Select network:", options).prompt()?;
-        if selection == "other" {
-            let custom = inquire::Text::new("Enter network name:").prompt()?;
-            Ok(Some(custom))
-        } else {
-            Ok(Some(selection.to_string()))
-        }
+        Ok(selection.split(" — ").next().map(str::to_string))
     }
 }
 
@@ -176,7 +175,8 @@ impl AddressBookNetworkContext {
         contact: AddressBookAddContext,
         scope: &<AddressBookNetwork as interactive_clap::ToInteractiveClapContextScope>::InteractiveClapContextScope,
     ) -> color_eyre::eyre::Result<Self> {
-        let network = scope.network.trim().to_string();
+        let chains = ApiClient::new(&contact.context.config).get_chains()?;
+        let network = chain_key(&chains, &scope.network)?;
         let destination = if network.eq_ignore_ascii_case("near.com") {
             Destination::NearCom
         } else {
@@ -188,6 +188,31 @@ impl AddressBookNetworkContext {
             destination,
         })
     }
+}
+
+/// The web app's key for a network named by key or name: `ethereum` and
+/// `eth` are both `eth`. Entries stored under another name don't show in
+/// the web app.
+fn chain_key(chains: &[(String, String)], query: &str) -> color_eyre::eyre::Result<String> {
+    let wanted = crate::catalog::canonical_network(query);
+    chains
+        .iter()
+        .find(|(key, name)| {
+            key.eq_ignore_ascii_case(query.trim())
+                || crate::catalog::canonical_network(key) == wanted
+                || crate::catalog::canonical_network(name) == wanted
+        })
+        .map(|(key, _)| key.clone())
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "Unknown network '{query}'. Use one of: {}",
+                chains
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
 }
 
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
@@ -307,5 +332,35 @@ impl AddressBookRemoveContext {
         out!("{} Entry removed", "✓".green().bold());
 
         Ok(Self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn networks_are_stored_by_the_web_app_key() {
+        let chains: Vec<(String, String)> = [
+            ("eth", "Ethereum"),
+            ("bsc", "BNB Smart Chain"),
+            ("near", "NEAR"),
+            ("near.com", "near.com"),
+            ("qtc", "Quantus"),
+        ]
+        .map(|(key, name)| (key.to_string(), name.to_string()))
+        .to_vec();
+        for (query, key) in [
+            ("ethereum", "eth"),
+            ("ETH", "eth"),
+            ("bnb-smart-chain", "bsc"),
+            ("BSC", "bsc"),
+            ("near", "near"),
+            ("near.com", "near.com"),
+            ("qtc", "qtc"),
+        ] {
+            assert_eq!(chain_key(&chains, query).unwrap(), key, "{query}");
+        }
+        assert!(chain_key(&chains, "etherum").is_err());
     }
 }

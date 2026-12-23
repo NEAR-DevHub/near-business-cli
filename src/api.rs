@@ -455,6 +455,18 @@ impl ApiClient {
         Ok(resp.bytes().wrap_err("Failed to download export")?.to_vec())
     }
 
+    /// Networks the web app's address book uses, as `(key, name)`.
+    #[tracing::instrument(name = "Fetching networks ...", skip_all)]
+    pub fn get_chains(&self) -> Result<Vec<(String, String)>> {
+        #[derive(serde::Deserialize)]
+        struct Chain {
+            key: String,
+            name: String,
+        }
+        let chains: Vec<Chain> = self.send_json("Get networks", self.get("/chains"))?;
+        Ok(chains.into_iter().map(|c| (c.key, c.name)).collect())
+    }
+
     #[tracing::instrument(name = "Fetching deposit networks ...", skip_all)]
     pub fn get_deposit_tokens(&self) -> Result<BridgeAssetsResponse> {
         self.send_json("Get deposit tokens", self.get("/intents/deposit-tokens"))
