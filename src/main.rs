@@ -13,6 +13,7 @@ mod catalog;
 mod config;
 mod deposit;
 mod export_history;
+mod intent_check;
 mod legacy;
 mod members;
 mod payments;

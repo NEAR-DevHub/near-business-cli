@@ -1116,10 +1116,8 @@ pub(crate) fn build_confidential_proposal(
 
     let intent_response = api.generate_intent(&intent_request)?;
 
-    let payload_hash = intent_response
-        .get("payloadHash")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| color_eyre::eyre::eyre!("No payloadHash in generate-intent response"))?;
+    // The proposal signs this hash, so it must stand for the quote reviewed.
+    let payload_hash = &crate::intent_check::verify(&intent_response, treasury_id, quote)?;
 
     let domain_id = mpc_domain_id(&intent_response);
     let description = encode_to_markdown(&[
