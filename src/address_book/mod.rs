@@ -94,10 +94,10 @@ impl AddressBookListContext {
 
         for entry in &entries {
             table.add_row(prettytable::row![
-                entry.name,
-                entry.address,
+                crate::display::safe(&entry.name),
+                crate::display::safe(&entry.address),
                 entry.networks.join(", "),
-                entry.note.as_deref().unwrap_or("-"),
+                crate::display::safe(entry.note.as_deref().unwrap_or("-")),
                 entry.id,
             ]);
         }

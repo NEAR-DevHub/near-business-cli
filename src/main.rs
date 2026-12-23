@@ -20,6 +20,7 @@ mod auth;
 mod catalog;
 mod config;
 mod deposit;
+mod display;
 mod export_history;
 mod intent_check;
 mod legacy;

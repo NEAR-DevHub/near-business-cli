@@ -168,7 +168,7 @@ impl ActivityContext {
                 &entry.block_time,
                 &entry.token_id,
                 entry.amount.to_string(),
-                entry.counterparty.as_deref().unwrap_or("-"),
+                crate::display::safe(entry.counterparty.as_deref().unwrap_or("-")),
                 entry
                     .value_usd
                     .map(|v| format!("${:.2}", v))

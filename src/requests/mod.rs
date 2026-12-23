@@ -177,8 +177,11 @@ impl RequestsViewContext {
             "Status:      {}",
             color_status(status::shown(&proposal, period, status::now_ns()))
         );
-        out!("Proposer:    {}", proposal.proposer);
-        out!("Description: {}", proposal.description);
+        out!("Proposer:    {}", crate::display::safe(&proposal.proposer));
+        out!(
+            "Description: {}",
+            crate::display::safe(&proposal.description)
+        );
         out!(
             "Submitted:   {}",
             format_submission_time(&proposal.submission_time)
@@ -616,7 +619,7 @@ fn print_details(api: &ApiClient, treasury_id: &str, proposal: &crate::types::Pr
         "Confidential details (from Near Business; on chain the request only signs a hash):".bold()
     );
     for line in details::lines(&decoded, &url) {
-        out!("{line}");
+        out!("{}", crate::display::safe(&line));
     }
 }
 
@@ -635,8 +638,10 @@ fn request_summary(
     treasury_id: &str,
     names: &details::AssetNames,
 ) -> String {
-    details::decode(proposal, treasury_id, names)
-        .map_or_else(|| proposal.description.clone(), |d| details::summary(&d))
+    details::decode(proposal, treasury_id, names).map_or_else(
+        || crate::display::safe(&proposal.description),
+        |d| crate::display::safe(&details::summary(&d)),
+    )
 }
 
 fn print_proposals_table(api: &ApiClient, treasury_id: &str, proposals: &[crate::types::Proposal]) {
@@ -669,7 +674,7 @@ fn print_proposals_table(api: &ApiClient, treasury_id: &str, proposals: &[crate:
         table.add_row(prettytable::Row::new(vec![
             prettytable::Cell::new(&p.id.to_string()),
             status_cell(status::shown(p, period, now)),
-            prettytable::Cell::new(&p.proposer),
+            prettytable::Cell::new(&crate::display::safe(&p.proposer)),
             prettytable::Cell::new(&desc),
             prettytable::Cell::new(&vote_summary),
         ]));

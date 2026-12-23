@@ -182,17 +182,19 @@ impl ToFileContext {
 
         // Created before the export, which may use up one of the plan's
         // exports: a path that can't be written must fail first.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => color_eyre::eyre::eyre!(
-                    "'{}' already exists. Pick another file name.",
-                    path.display()
-                ),
-                _ => color_eyre::eyre::eyre!("Could not create '{}': {e}", path.display()),
-            })?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // The history of a confidential treasury: readable by its owner only.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        // Written through this handle, so the path can't be swapped meanwhile.
+        let mut file = options.open(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => color_eyre::eyre::eyre!(
+                "'{}' already exists. Pick another file name.",
+                path.display()
+            ),
+            _ => color_eyre::eyre::eyre!("Could not create '{}': {e}", path.display()),
+        })?;
 
         // As in the web app: the backend syncs confidential history in the
         // background, so ask for the latest first.
@@ -210,9 +212,12 @@ impl ToFileContext {
         let saved = api
             .export_history(&context.treasury_id, start, end, format, account_id)
             .and_then(|data| {
-                std::fs::write(&path, &data).map_err(|e| {
-                    color_eyre::eyre::eyre!("Could not write '{}': {e}", path.display())
-                })
+                use std::io::Write;
+                file.write_all(&data)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| {
+                        color_eyre::eyre::eyre!("Could not write '{}': {e}", path.display())
+                    })
             });
         if let Err(e) = saved {
             // Only the empty file created above.

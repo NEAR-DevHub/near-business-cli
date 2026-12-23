@@ -23,6 +23,15 @@ impl ApiClient {
         }
     }
 
+    /// An account id for a URL path. Anything else could reach another
+    /// endpoint, e.g. `../user/treasuries`.
+    fn account_segment(account_id: &str) -> Result<&str> {
+        account_id
+            .parse::<near_primitives::types::AccountId>()
+            .map(|_| account_id)
+            .map_err(|e| eyre!("'{account_id}' is not a NEAR account id: {e}"))
+    }
+
     fn url(&self, path: &str) -> String {
         let base_url = self.base_url.trim_end_matches('/');
         let path = path.trim_start_matches('/');
@@ -221,7 +230,7 @@ impl ApiClient {
     /// `page_size`, in snake_case), oldest first unless sorted.
     #[tracing::instrument(name = "Listing proposals ...", skip_all)]
     pub fn list_proposals(&self, dao_id: &str, status: Option<&str>) -> Result<PaginatedProposals> {
-        let mut req = self.get(&format!("/proposals/{}", dao_id));
+        let mut req = self.get(&format!("/proposals/{}", Self::account_segment(dao_id)?));
         if let Some(s) = status {
             req = req.query(&[("statuses", s)]);
         }
@@ -237,7 +246,11 @@ impl ApiClient {
     #[tracing::instrument(name = "Fetching proposal ...", skip_all)]
     pub fn get_proposal(&self, dao_id: &str, proposal_id: u64) -> Result<Proposal> {
         let resp = self
-            .get(&format!("/proposal/{}/{}", dao_id, proposal_id))
+            .get(&format!(
+                "/proposal/{}/{}",
+                Self::account_segment(dao_id)?,
+                proposal_id
+            ))
             .send()
             .wrap_err("Failed to get proposal")?;
         if !resp.status().is_success() {
@@ -598,6 +611,14 @@ impl ApiClient {
     /// Current state of a submission the relay answered `Pending` for. An
     /// error means the state could not be read, not that the relay failed.
     pub fn get_relay_submission(&self, submission_id: &str) -> Result<RelayReply> {
+        // The id comes from the backend: a UUID, never a path.
+        if submission_id.is_empty()
+            || !submission_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return Err(eyre!("Unexpected submission id '{submission_id}'"));
+        }
         let resp = self
             .get(&format!("/relay/submissions/{submission_id}"))
             .timeout(std::time::Duration::from_secs(10))
