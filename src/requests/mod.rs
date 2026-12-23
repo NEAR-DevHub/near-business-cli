@@ -1,8 +1,8 @@
 mod details;
+mod status;
 
 use crate::api::ApiClient;
 use crate::config::{NearBusinessContext, TreasuryContext};
-use crate::types::ProposalStatus;
 use colored::Colorize;
 use strum::{EnumDiscriminants, EnumIter, EnumMessage};
 
@@ -76,28 +76,43 @@ pub enum RequestsCommand {
 #[interactive_clap(input_context = TreasuryContext)]
 #[interactive_clap(output_context = RequestsListContext)]
 pub struct RequestsList {
-    #[interactive_clap(long)]
     #[interactive_clap(skip_default_input_arg)]
-    /// Filter by status (InProgress, Approved, Rejected, Expired)
+    /// Which requests: in-progress, approved, rejected, expired, failed or all
     status: String,
+}
+
+/// `list` values and the backend's status filter for each.
+const LIST_STATUSES: [(&str, Option<&str>); 6] = [
+    ("all", None),
+    ("in-progress", Some("InProgress")),
+    ("approved", Some("Approved")),
+    ("rejected", Some("Rejected")),
+    ("expired", Some("Expired")),
+    ("failed", Some("Failed")),
+];
+
+fn status_filter(input: &str) -> color_eyre::eyre::Result<Option<&'static str>> {
+    LIST_STATUSES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(input.trim()))
+        .map(|(_, filter)| *filter)
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "Unknown status '{input}': use one of {}",
+                LIST_STATUSES
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
 }
 
 impl RequestsList {
     fn input_status(_context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
-        let options = vec![
-            "All",
-            "InProgress",
-            "Approved",
-            "Rejected",
-            "Expired",
-            "Failed",
-        ];
-        let selection = inquire::Select::new("Filter by status:", options).prompt()?;
-        if selection == "All" {
-            Ok(Some(String::new()))
-        } else {
-            Ok(Some(selection.to_string()))
-        }
+        let options: Vec<&str> = LIST_STATUSES.iter().map(|(name, _)| *name).collect();
+        let selection = inquire::Select::new("Which requests?", options).prompt()?;
+        Ok(Some(selection.to_string()))
     }
 }
 
@@ -113,13 +128,7 @@ impl RequestsListContext {
         let treasury_id = &previous_context.treasury_id;
         let api = ApiClient::new(&previous_context.config);
 
-        let status_filter = if scope.status.is_empty() {
-            None
-        } else {
-            Some(scope.status.as_str())
-        };
-
-        let result = api.list_proposals(treasury_id, status_filter)?;
+        let result = api.list_proposals(treasury_id, status_filter(&scope.status)?)?;
 
         if result.proposals.is_empty() {
             tracing::info!("{}", "No proposals found.".dimmed());
@@ -163,7 +172,11 @@ impl RequestsViewContext {
         let proposal = api.get_proposal(treasury_id, scope.proposal_id)?;
 
         out!("{}", format!("Proposal #{}", proposal.id).cyan().bold());
-        out!("Status:      {}", format_status(&proposal.status));
+        let period = treasury_period(&api, treasury_id);
+        out!(
+            "Status:      {}",
+            color_status(status::shown(&proposal, period, status::now_ns()))
+        );
         out!("Proposer:    {}", proposal.proposer);
         out!("Description: {}", proposal.description);
         out!(
@@ -322,6 +335,7 @@ impl RequestsApproveContext {
 
         let api = ApiClient::new(&previous_context.config);
         let proposal = api.get_proposal(treasury_id, scope.proposal_id)?;
+        ensure_votable(&api, treasury_id, &proposal)?;
 
         tracing::info!(
             "{} proposal #{} on {}...",
@@ -406,6 +420,7 @@ impl RequestsRejectContext {
 
         let api = ApiClient::new(&previous_context.config);
         let proposal = api.get_proposal(treasury_id, scope.proposal_id)?;
+        ensure_votable(&api, treasury_id, &proposal)?;
 
         tracing::info!(
             "{} proposal #{} on {}...",
@@ -626,6 +641,8 @@ fn request_summary(
 
 fn print_proposals_table(api: &ApiClient, treasury_id: &str, proposals: &[crate::types::Proposal]) {
     let names = list_names(api, proposals);
+    let period = treasury_period(api, treasury_id);
+    let now = status::now_ns();
     let mut table = prettytable::Table::new();
     table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
     table.set_titles(prettytable::row![bFc => "ID", "Status", "Proposer", "Description", "Votes"]);
@@ -646,12 +663,12 @@ fn print_proposals_table(api: &ApiClient, treasury_id: &str, proposals: &[crate:
                 .values()
                 .filter(|v| matches!(v, crate::types::Vote::Reject))
                 .count();
-            format!("{} yes / {} no", approves, rejects)
+            format!("{approves} approve / {rejects} reject")
         };
 
         table.add_row(prettytable::Row::new(vec![
             prettytable::Cell::new(&p.id.to_string()),
-            status_cell(&p.status),
+            status_cell(status::shown(p, period, now)),
             prettytable::Cell::new(&p.proposer),
             prettytable::Cell::new(&desc),
             prettytable::Cell::new(&vote_summary),
@@ -660,44 +677,54 @@ fn print_proposals_table(api: &ApiClient, treasury_id: &str, proposals: &[crate:
     tracing_indicatif::suspend_tracing_indicatif(|| table.printstd());
 }
 
-fn format_status(status: &ProposalStatus) -> String {
-    match status {
-        ProposalStatus::InProgress => "In Progress".yellow().to_string(),
-        ProposalStatus::Approved => "Approved".green().to_string(),
-        ProposalStatus::Rejected => "Rejected".red().to_string(),
-        ProposalStatus::Removed => "Removed".dimmed().to_string(),
-        ProposalStatus::Expired => "Expired".dimmed().to_string(),
-        ProposalStatus::Moved => "Moved".blue().to_string(),
-        ProposalStatus::Failed => "Failed".red().bold().to_string(),
+/// The treasury's voting period; the default when the policy can't be read.
+fn treasury_period(api: &ApiClient, treasury_id: &str) -> u64 {
+    api.get_treasury_policy(treasury_id)
+        .map(|policy| status::period_ns(&policy))
+        .unwrap_or(status::DEFAULT_PERIOD_NS)
+}
+
+/// Refuses a vote the contract would not count.
+fn ensure_votable(
+    api: &ApiClient,
+    treasury_id: &str,
+    proposal: &crate::types::Proposal,
+) -> color_eyre::eyre::Result<()> {
+    match status::shown(
+        proposal,
+        treasury_period(api, treasury_id),
+        status::now_ns(),
+    ) {
+        "In Progress" => Ok(()),
+        shown => Err(color_eyre::eyre::eyre!(
+            "Request #{} is {}: it can no longer be voted on.",
+            proposal.id,
+            shown.to_lowercase()
+        )),
     }
 }
 
-fn status_cell(status: &ProposalStatus) -> prettytable::Cell {
+fn color_status(label: &str) -> String {
+    match label {
+        "In Progress" | "Open" => label.yellow().to_string(),
+        "Approved" => label.green().to_string(),
+        "Rejected" | "Failed" => label.red().to_string(),
+        "Moved" => label.blue().to_string(),
+        _ => label.dimmed().to_string(),
+    }
+}
+
+fn status_cell(label: &str) -> prettytable::Cell {
     use prettytable::Attr;
     use prettytable::color;
-    match status {
-        ProposalStatus::InProgress => {
-            prettytable::Cell::new("In Progress").with_style(Attr::ForegroundColor(color::YELLOW))
-        }
-        ProposalStatus::Approved => {
-            prettytable::Cell::new("Approved").with_style(Attr::ForegroundColor(color::GREEN))
-        }
-        ProposalStatus::Rejected => {
-            prettytable::Cell::new("Rejected").with_style(Attr::ForegroundColor(color::RED))
-        }
-        ProposalStatus::Removed => {
-            prettytable::Cell::new("Removed").with_style(Attr::ForegroundColor(color::BRIGHT_BLACK))
-        }
-        ProposalStatus::Expired => {
-            prettytable::Cell::new("Expired").with_style(Attr::ForegroundColor(color::BRIGHT_BLACK))
-        }
-        ProposalStatus::Moved => {
-            prettytable::Cell::new("Moved").with_style(Attr::ForegroundColor(color::BLUE))
-        }
-        ProposalStatus::Failed => prettytable::Cell::new("Failed")
-            .with_style(Attr::ForegroundColor(color::RED))
-            .with_style(Attr::Bold),
-    }
+    let color = match label {
+        "In Progress" | "Open" => color::YELLOW,
+        "Approved" => color::GREEN,
+        "Rejected" | "Failed" => color::RED,
+        "Moved" => color::BLUE,
+        _ => color::BRIGHT_BLACK,
+    };
+    prettytable::Cell::new(label).with_style(Attr::ForegroundColor(color))
 }
 
 #[cfg(test)]

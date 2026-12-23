@@ -1,5 +1,3 @@
-use std::str::FromStr;
-
 mod bulk;
 
 use crate::api::ApiClient;
@@ -505,7 +503,8 @@ impl PaymentCommentContext {
                 // amounts are scaled with the destination-side decimals (they
                 // can differ, e.g. 18 vs 24).
                 PaymentNetwork::Chain(network) => (
-                    network.routing_id().to_string(),
+                    crate::catalog::destination_chain_quote_asset_id(network.routing_id())
+                        .to_string(),
                     "DESTINATION_CHAIN",
                     network.decimals,
                 ),
@@ -543,6 +542,25 @@ impl PaymentCommentContext {
                 &raw_amount,
                 &receiver,
             )?;
+            crate::intent_check::expect_quote(
+                &quote,
+                &[
+                    ("/quoteRequest/originAsset", &origin_asset),
+                    ("/quoteRequest/destinationAsset", &destination_asset),
+                    ("/quoteRequest/recipient", &receiver),
+                    ("/quoteRequest/recipientType", recipient_type),
+                ],
+            )?;
+            let delivers = crate::intent_check::units(&quote, "/quote/amountOut")?;
+            if delivers
+                < raw_amount
+                    .parse::<num_bigint::BigUint>()
+                    .unwrap_or_default()
+            {
+                return Err(color_eyre::eyre::eyre!(
+                    "Nothing was signed: the quote delivers {delivers}, less than the {raw_amount} requested (smallest units)."
+                ));
+            }
 
             build_confidential_proposal(&api, treasury_id, &quote, &scope.text)?
         };
@@ -782,6 +800,8 @@ pub(crate) fn validate_amount(input: &str) -> Result<(), String> {
 }
 
 /// Parse a human amount (e.g. "0.5") into a raw integer string at `decimals`.
+/// The symbol is only for messages: it may hold digits or spaces (`USDT0`,
+/// `BTC (Legacy)`).
 pub(crate) fn normalize_amount(
     amount: &str,
     symbol: &str,
@@ -790,16 +810,15 @@ pub(crate) fn normalize_amount(
     // Re-validate here: amounts passed as CLI arguments skip the interactive
     // prompt validator.
     validate_amount(amount).map_err(|e| color_eyre::eyre::eyre!(e))?;
-
-    let ft_input = format!("{} {}", amount.trim(), symbol);
-    let ft = near_cli_rs::types::ft_properties::FungibleToken::from_str(&ft_input)
-        .map_err(|e| color_eyre::eyre::eyre!("Invalid amount '{}': {}", amount, e))?;
-    let ft_metadata = near_cli_rs::types::ft_properties::FtMetadata {
-        symbol: symbol.to_string(),
-        decimals,
-    };
-    let normalized = ft.normalize(&ft_metadata)?;
-    Ok(normalized.amount().to_string())
+    let parsed = crate::amounts::Decimal::parse(amount)
+        .ok_or_else(|| color_eyre::eyre::eyre!("Invalid amount '{}'", amount.trim()))?;
+    if !parsed.fits(decimals) {
+        return Err(color_eyre::eyre::eyre!(
+            "'{}' has more decimals than {symbol} supports ({decimals})",
+            amount.trim()
+        ));
+    }
+    Ok(parsed.to_units(decimals).to_string())
 }
 
 /// Replicates the web app's `encodeToMarkdown`: "* Key Name: value" pairs joined with
@@ -1193,6 +1212,18 @@ pub(crate) mod tests {
         assert!(normalize_amount("0", "USDT", 6).is_err());
         // more fractional digits than the token supports
         assert!(normalize_amount("0.0000001", "USDT", 6).is_err());
+        // Trailing zeros and symbols that aren't plain letters.
+        assert_eq!(normalize_amount("10.0", "USDC", 6).unwrap(), "10000000");
+        assert_eq!(
+            normalize_amount("2.50", "NEAR", 24).unwrap(),
+            "2500000000000000000000000"
+        );
+        assert_eq!(normalize_amount("5", "USDT0", 6).unwrap(), "5000000");
+        assert_eq!(
+            normalize_amount("1", "BTC (Legacy)", 8).unwrap(),
+            "100000000"
+        );
+        assert_eq!(normalize_amount("0.1000000", "USDT", 6).unwrap(), "100000");
     }
 
     #[test]

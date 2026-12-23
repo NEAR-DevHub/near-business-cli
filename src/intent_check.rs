@@ -152,6 +152,32 @@ pub fn verify(
     }
 }
 
+/// Checks that a firm quote or order is the one the user reviewed: every
+/// `(pointer, value)` must match. Called before its intent is signed.
+pub fn expect_quote(quote_metadata: &Value, expected: &[(&str, &str)]) -> Result<()> {
+    for (pointer, value) in expected {
+        let actual = quote_metadata
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !actual.eq_ignore_ascii_case(value) {
+            return Err(eyre!(
+                "Nothing was signed: the quote Near Business returned is not the one reviewed ({pointer} is '{actual}', expected '{value}')."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Smallest-unit amount at `pointer`, e.g. `/quote/amountIn`.
+pub fn units(quote_metadata: &Value, pointer: &str) -> Result<num_bigint::BigUint> {
+    quote_metadata
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .and_then(|amount| amount.parse().ok())
+        .ok_or_else(|| eyre!("Nothing was signed: the quote has no {pointer}."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +221,21 @@ mod tests {
         assert_eq!(
             nep413_hash(&reply["intent"]["payload"]).unwrap(),
             "274c0f6f8728d3eb8644fba106b38d704684563cb910219ebc7bd1b2d3f2e3d6"
+        );
+    }
+
+    #[test]
+    fn expect_quote_compares_every_field() {
+        let quote = quote();
+        assert!(expect_quote(&quote, &[("/quoteRequest/originAsset", "NEP141:wrap.near")]).is_ok());
+        let error = expect_quote(&quote, &[("/quote/depositAddress", "other")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("Nothing was signed"), "{error}");
+        assert!(expect_quote(&quote, &[("/quote/missing", "x")]).is_err());
+        assert_eq!(
+            units(&quote, "/quote/amountIn").unwrap().to_string(),
+            "100000000000000000000000"
         );
     }
 

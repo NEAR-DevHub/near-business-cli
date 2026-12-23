@@ -755,6 +755,8 @@ impl MaxPriceDeviation {
 pub struct MaxPriceDeviationContext {
     order: SwapOrder,
     slippage_bps: u32,
+    /// The reviewed bound: least received, or most paid.
+    reviewed: BigUint,
 }
 
 impl MaxPriceDeviationContext {
@@ -767,9 +769,16 @@ impl MaxPriceDeviationContext {
         out!("{}", "Swap at the current price".bold());
         order.pair.print_quote(&amounts, order.amount_side);
         payments::warn_low_balance(&order.pair.sell, &amounts.pay.digits);
+        // What the review promised: the least it delivers when selling an
+        // exact amount, the most it spends when receiving one.
+        let reviewed = match order.amount_side {
+            AmountSide::Sell => amounts.min_get,
+            AmountSide::Receive => amounts.pay.digits,
+        };
         Ok(Self {
             order,
             slippage_bps,
+            reviewed,
         })
     }
 }
@@ -802,9 +811,12 @@ impl CurrentPriceCommentContext {
         let MaxPriceDeviationContext {
             order,
             slippage_bps,
+            reviewed,
         } = previous_context;
         Ok(Self(order.pair.proposal(scope.text.clone(), move |pair| {
-            pair.quote(order.amount_side, &order.amount, slippage_bps, false)
+            let quote = pair.quote(order.amount_side, &order.amount, slippage_bps, false)?;
+            check_firm_quote(pair, &quote, order.amount_side, &order.amount, &reviewed)?;
+            Ok(quote)
         })))
     }
 }
@@ -998,9 +1010,81 @@ impl LimitOrderCommentContext {
                 &price,
                 resting_seconds,
             );
-            ApiClient::new(&pair.config).create_limit_order(&request)
+            let metadata = ApiClient::new(&pair.config).create_limit_order(&request)?;
+            // Never fund more than reviewed, of anything but the pair.
+            crate::intent_check::expect_quote(
+                &metadata,
+                &[
+                    ("/quoteRequest/originAsset", &pair.sell_asset),
+                    ("/quoteRequest/destinationAsset", &pair.receive.id),
+                    ("/quoteRequest/recipient", &pair.treasury_id),
+                ],
+            )?;
+            let pays = crate::intent_check::units(&metadata, "/quote/amountIn")?;
+            if pays > terms.pay {
+                return Err(color_eyre::eyre::eyre!(
+                    "Nothing was signed: the order would spend {}, more than the {} reviewed.",
+                    pair.sell_text(&pays),
+                    pair.sell_text(&terms.pay)
+                ));
+            }
+            Ok(metadata)
         })))
     }
+}
+
+/// Refuses a firm quote that is not the swap reviewed, or worse than the
+/// review promised: it must deliver at least the reviewed minimum when
+/// selling an exact amount, and spend at most the reviewed maximum when
+/// receiving one. Prints what is signed.
+fn check_firm_quote(
+    pair: &SwapPair,
+    quote: &serde_json::Value,
+    side: AmountSide,
+    amount: &BigUint,
+    reviewed: &BigUint,
+) -> color_eyre::eyre::Result<()> {
+    crate::intent_check::expect_quote(
+        quote,
+        &[
+            ("/quoteRequest/originAsset", &pair.sell_asset),
+            ("/quoteRequest/destinationAsset", &pair.receive.id),
+            ("/quoteRequest/recipient", &pair.treasury_id),
+        ],
+    )?;
+    let firm = pair.quote_amounts(quote)?;
+    let off = match side {
+        AmountSide::Sell => firm.pay.digits != *amount,
+        AmountSide::Receive => firm.get.digits < *amount,
+    };
+    if off {
+        return Err(color_eyre::eyre::eyre!(
+            "Nothing was signed: the quote is not for the amount reviewed ({} for {}).",
+            pair.sell_text(&firm.pay.digits),
+            pair.receive_text(&firm.get.digits)
+        ));
+    }
+    let moved = match side {
+        AmountSide::Sell if firm.get.digits < *reviewed => Some(format!(
+            "it now receives {}, less than the {} reviewed",
+            pair.receive_text(&firm.get.digits),
+            pair.receive_text(reviewed)
+        )),
+        AmountSide::Receive if firm.expected_pay > *reviewed => Some(format!(
+            "it now spends {}, more than the {} reviewed",
+            pair.sell_text(&firm.expected_pay),
+            pair.sell_text(reviewed)
+        )),
+        _ => None,
+    };
+    if let Some(moved) = moved {
+        return Err(color_eyre::eyre::eyre!(
+            "Nothing was signed: the price moved past your limit since the review ({moved}). Run the command again to see the new price."
+        ));
+    }
+    out!("Signing this quote:");
+    pair.print_quote(&firm, side);
+    Ok(())
 }
 
 /// Order body, stated in the pair's base token as the web app does.

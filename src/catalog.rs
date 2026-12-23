@@ -9,6 +9,28 @@ use crate::types::{BridgeAsset, BridgeNetwork};
 const USDC_HYPERLIQUID_QUOTE_ID: &str =
     "1cs_v1:hypercore:erc20:0xb88339cb7199b77e23db6e890353e22632ba630f";
 
+/// Polygon USDC and USDT held on Intents, and the ids a withdrawal to
+/// Polygon quotes (same contracts). Mirrors the backend's
+/// `destination_chain_quote_asset_id`, which rewrites them.
+const POLYGON_QUOTE_IDS: [(&str, &str); 2] = [
+    (
+        "nep245:v2_1.omni.hot.tg:137_qiStmoQJDQPTebaPjgx5VBxZv6L",
+        "nep141:pol-0x3c499c542cef5e3811e1192ce70d8cc03d5c3359.omdep.near",
+    ),
+    (
+        "nep245:v2_1.omni.hot.tg:137_3hpYoaLtt8MP1Z2GH1U473DMRKgr",
+        "nep141:pol-0xc2132d05d31c914a87c6611c10748aeb04b58e8f.omdep.near",
+    ),
+];
+
+/// The asset a withdrawal to a chain quotes for `asset_id`.
+pub fn destination_chain_quote_asset_id(asset_id: &str) -> &str {
+    POLYGON_QUOTE_IDS
+        .iter()
+        .find(|(held, _)| held.eq_ignore_ascii_case(asset_id))
+        .map_or(asset_id, |(_, quoted)| quoted)
+}
+
 /// Catalog name of a network, compacted, with common short names expanded.
 pub(crate) fn canonical_network(name: &str) -> String {
     let compact = compact_chain_key(name);
