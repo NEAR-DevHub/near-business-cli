@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/NEAR-DevHub/near-business-cli/compare/v0.2.5...v0.3.0) - 2026-12-23
+
+### Added
+
+- [**breaking**] confidential-only, self-explanatory commands, deposits, bulk payments, swaps, limit orders and history export ([#14](https://github.com/NEAR-DevHub/near-business-cli/pull/14))
+
 ## [0.2.5](https://github.com/NEAR-DevHub/near-business-cli/compare/v0.2.4...v0.2.5) - 2026-11-26
 
 ### Other
