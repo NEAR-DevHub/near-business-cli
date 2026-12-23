@@ -5,24 +5,18 @@ mod bulk;
 use crate::api::ApiClient;
 use crate::config::{NearBusinessContext, TreasuryContext};
 use crate::recipient::{Blockchain, Destination, validate_recipient};
-use crate::types::{SimplifiedToken, TokenResidency};
+use crate::types::SimplifiedToken;
 use colored::Colorize;
 use strum::{EnumDiscriminants, EnumIter, EnumMessage};
 
-/// Destination network sentinel: direct transfer on the NEAR chain (Transfer
-/// proposal kind, no 1Click involved).
-const NETWORK_NEAR_DIRECT: &str = "near";
+/// The NEAR chain, as a destination network.
+const NETWORK_NEAR: &str = "near";
 /// Destination network sentinel: the recipient's NEAR Intents (near.com)
 /// balance. Funds stay inside intents.near.
 const NETWORK_NEAR_COM: &str = "near.com";
 
 /// v1.signer `sign` gas, mirrors the web app's `V1_SIGNER_GAS` (15 TGas).
 const V1_SIGNER_GAS: &str = "15000000000000";
-/// ft_transfer / mt_transfer gas, mirrors the web app's `FT_TRANSFER_GAS` (150 TGas).
-const FT_TRANSFER_GAS: &str = "150000000000000";
-/// near_deposit gas, mirrors the web app's `STORAGE_DEPOSIT_GAS` (10 TGas).
-const NEAR_DEPOSIT_GAS: &str = "10000000000000";
-
 #[derive(Debug, Clone, interactive_clap::InteractiveClap)]
 #[interactive_clap(input_context = NearBusinessContext)]
 #[interactive_clap(output_context = PaymentsTreasuryContext)]
@@ -85,7 +79,7 @@ pub enum PaymentsCommand {
 #[interactive_clap(output_context = PaymentSendContext)]
 pub struct PaymentSend {
     #[interactive_clap(skip_default_input_arg)]
-    /// Amount the recipient receives with its token, e.g. '0.5 NEAR'. The token is a symbol (USDT), symbol@flavor (USDT@intents, USDT@ft, NEAR@near), or a contract id
+    /// Amount the recipient receives with its token, e.g. '0.5 NEAR'. The token is a symbol (USDT), symbol@network when the treasury holds it on several (USDT@ethereum), or a contract id
     amount: String,
     #[interactive_clap(named_arg)]
     /// Network the recipient is paid on
@@ -94,11 +88,7 @@ pub struct PaymentSend {
 
 impl PaymentSend {
     fn input_amount(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
-        prompt_amount_of(prompt_treasury_token(
-            context,
-            "Select token to send:",
-            is_sendable,
-        )?)
+        prompt_amount_of(prompt_treasury_token(context, "Select token to send:")?)
     }
 }
 
@@ -127,38 +117,35 @@ impl PaymentSendContext {
 pub(crate) fn prompt_treasury_token(
     context: &TreasuryContext,
     message: &str,
-    filter: fn(&SimplifiedToken) -> bool,
 ) -> color_eyre::eyre::Result<Option<String>> {
     let api = ApiClient::new(&context.config);
     let assets = api.get_assets(&context.treasury_id)?;
-    let sendable: Vec<&SimplifiedToken> = assets.iter().filter(|t| is_sendable(t)).collect();
-    let offered: Vec<&SimplifiedToken> = sendable.iter().copied().filter(|t| filter(t)).collect();
-
-    if offered.is_empty() {
-        return Err(color_eyre::eyre::eyre!(
-            "No transferable assets available in treasury."
-        ));
+    let held: Vec<&SimplifiedToken> = assets.iter().collect();
+    if held.is_empty() {
+        return Err(no_confidential_balance(&context.treasury_id));
     }
 
-    // The same symbol can appear in several flavors (native NEAR vs NEAR
-    // on Intents, NEAR-chain FT vs Intents balance, …) — make each entry
-    // distinguishable and return an unambiguous selector, not the symbol.
-    let options: Vec<String> = offered
+    let options: Vec<String> = held
         .iter()
         .map(|t| {
-            let balance = crate::assets::format_balance_human(&t.balance, t.decimals);
             format!(
                 "{} — {} (balance: {})",
-                t.symbol,
-                token_flavor_label(t),
-                balance
+                token_selector(t, &held),
+                t.chain_name,
+                crate::assets::format_balance_human(&t.balance, t.decimals)
             )
         })
         .collect();
 
     let selection = inquire::Select::new(message, options.clone()).prompt()?;
     let index = options.iter().position(|o| o == &selection).unwrap();
-    Ok(Some(token_selector(offered[index], &sendable)))
+    Ok(Some(token_selector(held[index], &held)))
+}
+
+fn no_confidential_balance(treasury_id: &str) -> color_eyre::eyre::Report {
+    color_eyre::eyre::eyre!(
+        "{treasury_id} has no confidential balance. Add funds with `near-business deposit {treasury_id}`; public balances are managed in the web app."
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -169,25 +156,11 @@ pub struct PaymentTokenContext {
     pub(crate) signer_id: near_primitives::types::AccountId,
     pub(crate) token: SimplifiedToken,
     pub(crate) policy: crate::types::Policy,
-    pub(crate) is_confidential: bool,
 }
 
 impl PaymentTokenContext {
     pub(crate) fn proposal_bond(&self) -> u128 {
         proposal_bond(&self.policy)
-    }
-
-    /// Swaps and bulk payments spend the confidential (NEAR Intents) balance.
-    pub(crate) fn require_intents_token(&self) -> color_eyre::eyre::Result<()> {
-        if self.token.residency == TokenResidency::Intents {
-            return Ok(());
-        }
-        Err(color_eyre::eyre::eyre!(
-            "{} ({}) is not part of the confidential balance. Pick a token listed as 'Intents' in `near-business assets {}`.",
-            self.token.symbol,
-            token_flavor_label(&self.token),
-            self.treasury_id
-        ))
     }
 }
 
@@ -224,15 +197,11 @@ impl PaymentTokenContext {
         tracing::info!(
             target: "near_teach_me",
             parent: &tracing::Span::none(),
-            "Treasury {} is {}. Token {}: residency={}, contract_id={:?}, decimals={} → 1Click origin asset {}",
-            treasury_id,
-            if treasury_config.is_confidential { "CONFIDENTIAL (payments go through MPC-signed private intents)" } else { "public" },
+            "Token {} on {}: contract_id={:?}, decimals={}",
             token.symbol,
-            token.residency,
+            token.chain_name,
             token.contract_id,
             token.decimals,
-            resolve_origin_asset(&token)
-                .unwrap_or_else(|_| "<none: NEAR-direct transfers only>".to_string()),
         );
 
         Ok(Self {
@@ -242,7 +211,6 @@ impl PaymentTokenContext {
             signer_id,
             token,
             policy,
-            is_confidential: treasury_config.is_confidential,
         })
     }
 }
@@ -362,8 +330,6 @@ pub struct PaymentComment {
 pub(crate) enum PaymentNetwork {
     /// The recipient's near.com (NEAR Intents) balance.
     NearCom,
-    /// A `Transfer` of a token the treasury holds on the NEAR chain itself.
-    NearDirect,
     /// A withdrawal from NEAR Intents to a chain.
     Chain(crate::types::BridgeNetwork),
 }
@@ -372,7 +338,6 @@ impl PaymentNetwork {
     pub(crate) fn destination(&self) -> Destination {
         match self {
             Self::NearCom => Destination::NearCom,
-            Self::NearDirect => Destination::Chain(Some(Blockchain::Near)),
             Self::Chain(network) => Destination::Chain(Blockchain::from_network(&network.name)),
         }
     }
@@ -380,7 +345,6 @@ impl PaymentNetwork {
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::NearCom => NETWORK_NEAR_COM,
-            Self::NearDirect => NETWORK_NEAR_DIRECT,
             Self::Chain(network) => &network.name,
         }
     }
@@ -391,11 +355,6 @@ fn payable_networks(
     context: &PaymentTokenContext,
 ) -> color_eyre::eyre::Result<Vec<PaymentNetwork>> {
     let token = &context.token;
-    // Tokens on the NEAR chain itself are not part of the confidential
-    // balance, so they can only be transferred there.
-    if token.residency != TokenResidency::Intents {
-        return Ok(vec![PaymentNetwork::NearDirect]);
-    }
     let bridge = ApiClient::new(&context.business_config).get_swap_tokens()?;
     let mut networks = vec![PaymentNetwork::NearCom];
     if let Some(asset) = find_bridge_asset(&bridge.assets, &resolve_origin_asset(token)?) {
@@ -526,47 +485,19 @@ impl PaymentCommentContext {
         } = previous_context;
         let treasury_id = &previous_context.treasury_id;
         let token = &previous_context.token;
-        let is_confidential = previous_context.is_confidential;
         let api = ApiClient::new(&previous_context.business_config);
 
         let deposit = previous_context.proposal_bond();
 
         tracing::info!(
-            "Creating {} payment proposal: {} {} to {} (network: {})",
-            if is_confidential {
-                "confidential".magenta().to_string()
-            } else {
-                "public".to_string()
-            },
+            "Creating payment request: {} {} to {} (network: {})",
             amount.cyan(),
             token.symbol.cyan(),
             receiver.cyan(),
             network.name().cyan(),
         );
 
-        let (description, kind) = if matches!(network, PaymentNetwork::NearDirect) {
-            // Direct on-chain transfer: the DAO's built-in Transfer kind moves
-            // funds straight to a NEAR account, no 1Click involved.
-            let raw_amount = normalize_amount(&amount, &token.symbol, token.decimals)?;
-            let token_id = resolve_token_id(token)?;
-            tracing::info!(
-                target: "near_teach_me",
-                parent: &tracing::Span::none(),
-                "Direct transfer route: Sputnik `Transfer` proposal kind, token_id='{}', raw amount {} ({} decimals)",
-                token_id,
-                raw_amount,
-                token.decimals
-            );
-            let kind = serde_json::json!({
-                "Transfer": {
-                    "token_id": token_id,
-                    "receiver_id": receiver,
-                    "amount": raw_amount,
-                    "msg": serde_json::Value::Null,
-                }
-            });
-            (encode_to_markdown(&[("notes", scope.text.as_str())]), kind)
-        } else {
+        let (description, kind) = {
             // 1Click intents route (near.com or cross-chain).
             let origin_asset = resolve_origin_asset(token)?;
             let (destination_asset, recipient_type, amount_decimals) = match &network {
@@ -578,24 +509,12 @@ impl PaymentCommentContext {
                     "DESTINATION_CHAIN",
                     network.decimals,
                 ),
-                PaymentNetwork::NearCom | PaymentNetwork::NearDirect => (
-                    origin_asset.clone(),
-                    if is_confidential {
-                        "CONFIDENTIAL_INTENTS"
-                    } else {
-                        "INTENTS"
-                    },
-                    token.decimals,
-                ),
+                PaymentNetwork::NearCom => {
+                    (origin_asset.clone(), "CONFIDENTIAL_INTENTS", token.decimals)
+                }
             };
 
-            let deposit_type = if is_confidential {
-                "CONFIDENTIAL_INTENTS"
-            } else if matches!(token.residency, TokenResidency::Intents) {
-                "INTENTS"
-            } else {
-                "ORIGIN_CHAIN"
-            };
+            let deposit_type = "CONFIDENTIAL_INTENTS";
 
             let raw_amount = normalize_amount(&amount, &token.symbol, amount_decimals)?;
 
@@ -625,18 +544,7 @@ impl PaymentCommentContext {
                 &receiver,
             )?;
 
-            if is_confidential {
-                build_confidential_proposal(&api, treasury_id, &quote, &scope.text)?
-            } else {
-                build_public_intents_proposal(
-                    token,
-                    &origin_asset,
-                    &quote,
-                    &receiver,
-                    network.name(),
-                    &scope.text,
-                )?
-            }
+            build_confidential_proposal(&api, treasury_id, &quote, &scope.text)?
         };
 
         Ok(Self {
@@ -698,184 +606,116 @@ pub(crate) fn warn_low_balance(token: &SimplifiedToken, needed: &num_bigint::Big
     }
 }
 
-/// Only liquid balances can be sent as payments; lockup/staked rows cannot.
-pub(crate) fn is_sendable(token: &SimplifiedToken) -> bool {
-    matches!(
-        token.residency,
-        TokenResidency::Near | TokenResidency::Ft | TokenResidency::Intents
-    )
+/// The network a token is held on, as the CLI names it: `base`.
+pub(crate) fn token_network(token: &SimplifiedToken) -> String {
+    token.chain_name.trim().to_lowercase().replace(' ', "-")
 }
 
-/// Short residency tag used in `SYMBOL@flavor` selectors.
-fn residency_tag(residency: &TokenResidency) -> &'static str {
-    match residency {
-        TokenResidency::Near => "near",
-        TokenResidency::Ft => "ft",
-        TokenResidency::Intents => "intents",
-        TokenResidency::Lockup => "lockup",
-        TokenResidency::Staked => "staked",
-    }
+fn is_on_network(token: &SimplifiedToken, query: &str) -> bool {
+    let query = crate::catalog::canonical_network(query);
+    query == crate::catalog::canonical_network(&token.network)
+        || query == crate::catalog::canonical_network(&token.chain_name)
 }
 
-/// Human-readable flavor for the token selection list.
-pub(crate) fn token_flavor_label(token: &SimplifiedToken) -> String {
-    match token.residency {
-        TokenResidency::Near => "native, on NEAR".to_string(),
-        TokenResidency::Ft => format!(
-            "on NEAR{}",
-            token
-                .contract_id
-                .as_deref()
-                .map(|c| format!(", {c}"))
-                .unwrap_or_default()
-        ),
-        TokenResidency::Intents => format!(
-            "on Intents{}",
-            token
-                .contract_id
-                .as_deref()
-                .map(|c| format!(", {c}"))
-                .unwrap_or_default()
-        ),
-        TokenResidency::Lockup => "lockup".to_string(),
-        TokenResidency::Staked => "staked".to_string(),
-    }
-}
-
-/// Shortest unambiguous CLI selector for a token among its siblings:
-/// plain symbol when unique, `SYMBOL@flavor` when the symbol repeats across
-/// residencies, the contract id as a last resort.
+/// Shortest unambiguous CLI selector for a token among the treasury's:
+/// its symbol when unique, `SYMBOL@network` when the symbol is held on
+/// several networks, the contract id as a last resort.
 pub(crate) fn token_selector(token: &SimplifiedToken, all: &[&SimplifiedToken]) -> String {
-    let same_symbol = all
-        .iter()
-        .filter(|t| t.symbol.eq_ignore_ascii_case(&token.symbol))
-        .count();
-    if same_symbol <= 1 {
+    let same_symbol = |t: &&&SimplifiedToken| t.symbol.eq_ignore_ascii_case(&token.symbol);
+    if all.iter().filter(same_symbol).count() <= 1 {
         return token.symbol.clone();
     }
-    let same_flavor = all
+    let network = token_network(token);
+    let same_network = all
         .iter()
-        .filter(|t| t.symbol.eq_ignore_ascii_case(&token.symbol) && t.residency == token.residency)
+        .filter(same_symbol)
+        .filter(|t| is_on_network(t, &network))
         .count();
-    if same_flavor <= 1 {
-        return format!("{}@{}", token.symbol, residency_tag(&token.residency));
+    if same_network <= 1 {
+        return format!("{}@{}", token.symbol, network);
     }
     token
         .contract_id
         .clone()
-        .unwrap_or_else(|| format!("{}@{}", token.symbol, residency_tag(&token.residency)))
+        .unwrap_or_else(|| format!("{}@{}", token.symbol, network))
 }
 
-/// Resolve a user-supplied token query against the treasury assets.
+/// Resolves a token of the treasury's confidential balance.
 ///
 /// Accepted forms, in priority order:
-/// 1. contract id, with or without the `nep141:` prefix (always unambiguous)
-/// 2. `SYMBOL@flavor` where flavor is `near` | `ft` | `intents`
-/// 3. plain symbol — only when the treasury holds a single flavor of it
+/// 1. contract id, with or without the `nep141:` prefix
+/// 2. `SYMBOL@network`, e.g. `USDT@ethereum`
+/// 3. plain symbol, when the treasury holds it on one network only
 pub(crate) fn resolve_token<'a>(
     assets: &'a [SimplifiedToken],
     query: &str,
 ) -> color_eyre::eyre::Result<&'a SimplifiedToken> {
-    let sendable: Vec<&SimplifiedToken> = assets.iter().filter(|t| is_sendable(t)).collect();
+    let held: Vec<&SimplifiedToken> = assets.iter().collect();
     let query = query.trim();
-
-    let available = || {
-        sendable
+    // Selectors of 0.2.5 and older named where a token was held.
+    let query = query
+        .strip_suffix("@intents")
+        .or_else(|| query.strip_suffix("@INTENTS"))
+        .unwrap_or(query);
+    let options = |tokens: &[&SimplifiedToken]| {
+        tokens
             .iter()
-            .map(|t| token_selector(t, &sendable))
+            .map(|t| token_selector(t, &held))
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let not_found = || {
+        color_eyre::eyre::eyre!(
+            "The treasury's confidential balance has no '{query}'. It holds: {}. Public balances are managed in the web app.",
+            options(&held)
+        )
+    };
+    let one = |matches: Vec<&'a SimplifiedToken>, what: &str| match matches.as_slice() {
+        [token] => Ok(*token),
+        [] => Err(not_found()),
+        several => Err(color_eyre::eyre::eyre!(
+            "{what} matches several tokens — specify one of: {}",
+            options(several)
+        )),
+    };
 
-    if sendable.is_empty() {
+    if held.is_empty() {
         return Err(color_eyre::eyre::eyre!(
-            "No transferable assets available in treasury."
+            "The treasury has no confidential balance. Public balances are managed in the web app."
         ));
     }
 
-    // 1. Contract id match. The same contract can back several flavors (a
-    // NEAR-chain FT row and an Intents row), so demand uniqueness here too.
     let normalized_query = normalize_near_asset_id(query);
-    let contract_matches: Vec<&&SimplifiedToken> = sendable
+    let by_contract: Vec<&SimplifiedToken> = held
         .iter()
+        .copied()
         .filter(|t| {
             t.contract_id
                 .as_deref()
                 .is_some_and(|c| normalize_near_asset_id(c) == normalized_query)
         })
         .collect();
-    match contract_matches.as_slice() {
-        [token] => return Ok(token),
-        [] => {}
-        _ => {
-            return Err(color_eyre::eyre::eyre!(
-                "Contract '{}' matches several token flavors — specify one of: {}",
-                query,
-                contract_matches
-                    .iter()
-                    .map(|t| token_selector(t, &sendable))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
+    if !by_contract.is_empty() {
+        return one(by_contract, &format!("Contract '{query}'"));
     }
 
-    // 2. SYMBOL@flavor match.
-    if let Some((symbol, flavor)) = query.split_once('@') {
-        let flavor = flavor.to_ascii_lowercase();
-        let matches: Vec<&&SimplifiedToken> = sendable
-            .iter()
-            .filter(|t| {
-                t.symbol.eq_ignore_ascii_case(symbol) && residency_tag(&t.residency) == flavor
-            })
-            .collect();
-        return match matches.as_slice() {
-            [token] => Ok(token),
-            [] => Err(color_eyre::eyre::eyre!(
-                "Token '{}' not found in treasury. Available: {}",
-                query,
-                available()
-            )),
-            _ => Err(color_eyre::eyre::eyre!(
-                "Token '{}' is ambiguous — use a contract id instead. Available: {}",
-                query,
-                available()
-            )),
-        };
-    }
-
-    // 3. Plain symbol — must be unique.
-    let matches: Vec<&&SimplifiedToken> = sendable
-        .iter()
-        .filter(|t| t.symbol.eq_ignore_ascii_case(query))
-        .collect();
-    match matches.as_slice() {
-        [token] => Ok(token),
-        [] => Err(color_eyre::eyre::eyre!(
-            "Token '{}' not found in treasury. Available: {}",
-            query,
-            available()
-        )),
-        _ => Err(color_eyre::eyre::eyre!(
-            "Treasury holds {} flavors of '{}' — specify which one: {}",
-            matches.len(),
-            query,
-            matches
-                .iter()
-                .map(|t| token_selector(t, &sendable))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-    }
+    let (symbol, network) = match query.split_once('@') {
+        Some((symbol, network)) => (symbol, Some(network)),
+        None => (query, None),
+    };
+    one(
+        held.iter()
+            .copied()
+            .filter(|t| t.symbol.eq_ignore_ascii_case(symbol))
+            .filter(|t| network.is_none_or(|network| is_on_network(t, network)))
+            .collect(),
+        &format!("'{query}'"),
+    )
 }
 
-/// Map a treasury token to its 1Click intents origin asset id, mirrors
-/// the web app's `classifyPaymentToken().intentsOriginAsset`. Native NEAR is keyed
-/// off residency (wrapped NEAR FT rows also carry the "NEAR" symbol).
+/// The token's NEAR Intents asset id, the 1Click origin asset. Mirrors the
+/// web app's `classifyPaymentToken().intentsOriginAsset`.
 pub(crate) fn resolve_origin_asset(token: &SimplifiedToken) -> color_eyre::eyre::Result<String> {
-    if matches!(token.residency, TokenResidency::Near) {
-        return Ok("nep141:wrap.near".to_string());
-    }
     let contract_id = token.contract_id.as_deref().ok_or_else(|| {
         color_eyre::eyre::eyre!(
             "Token {} ({}) has no contract id — cannot route it through intents",
@@ -960,27 +800,6 @@ pub(crate) fn normalize_amount(
     };
     let normalized = ft.normalize(&ft_metadata)?;
     Ok(normalized.amount().to_string())
-}
-
-/// Sputnik Transfer kind token id: "" for native NEAR (by residency, not
-/// symbol — wrapped NEAR FT rows are also labeled "NEAR"), bare contract
-/// otherwise.
-fn resolve_token_id(token: &SimplifiedToken) -> color_eyre::eyre::Result<String> {
-    if matches!(token.residency, TokenResidency::Near) {
-        return Ok(String::new());
-    }
-
-    let contract_id = token.contract_id.as_deref().ok_or_else(|| {
-        color_eyre::eyre::eyre!(
-            "Token {} ({}) has no contract id — cannot build a transfer for it",
-            token.symbol,
-            token.residency
-        )
-    })?;
-    Ok(contract_id
-        .strip_prefix("nep141:")
-        .unwrap_or(contract_id)
-        .to_string())
 }
 
 /// Replicates the web app's `encodeToMarkdown`: "* Key Name: value" pairs joined with
@@ -1199,139 +1018,6 @@ fn v1_signer_sign_args(treasury_id: &str, payload_hash: &str, domain_id: u64) ->
     })
 }
 
-/// Public intents route: the proposal moves `amountIn` from the treasury to
-/// the 1Click deposit address; 1Click then delivers the requested amount to
-/// the recipient on the destination network.
-#[tracing::instrument(name = "Building transfer proposal ...", skip_all)]
-fn build_public_intents_proposal(
-    token: &SimplifiedToken,
-    origin_asset: &str,
-    quote: &serde_json::Value,
-    receiver: &str,
-    destination_network: &str,
-    notes: &str,
-) -> color_eyre::eyre::Result<(String, serde_json::Value)> {
-    let deposit_address = quote
-        .pointer("/quote/depositAddress")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| color_eyre::eyre::eyre!("No depositAddress in quote response"))?;
-    let amount_in = quote
-        .pointer("/quote/amountIn")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| color_eyre::eyre::eyre!("No amountIn in quote response"))?;
-
-    let kind = match token.residency {
-        // Funds already on intents.near → multi-token transfer to the deposit address.
-        TokenResidency::Intents => serde_json::json!({
-            "FunctionCall": {
-                "receiver_id": "intents.near",
-                "actions": [
-                    {
-                        "method_name": "mt_transfer",
-                        "args": json_to_base64(&serde_json::json!({
-                            "receiver_id": deposit_address,
-                            "amount": amount_in,
-                            "token_id": origin_asset,
-                        }))?,
-                        "deposit": "1",
-                        "gas": FT_TRANSFER_GAS,
-                    }
-                ]
-            }
-        }),
-        // Native NEAR → wrap first, then ft_transfer wNEAR to the deposit address.
-        TokenResidency::Near => serde_json::json!({
-            "FunctionCall": {
-                "receiver_id": "wrap.near",
-                "actions": [
-                    {
-                        "method_name": "near_deposit",
-                        "args": json_to_base64(&serde_json::json!({}))?,
-                        "deposit": amount_in,
-                        "gas": NEAR_DEPOSIT_GAS,
-                    },
-                    {
-                        "method_name": "ft_transfer",
-                        "args": json_to_base64(&serde_json::json!({
-                            "receiver_id": deposit_address,
-                            "amount": amount_in,
-                        }))?,
-                        "deposit": "1",
-                        "gas": FT_TRANSFER_GAS,
-                    }
-                ]
-            }
-        }),
-        // NEAR-chain FT → ft_transfer on the token contract.
-        _ => serde_json::json!({
-            "FunctionCall": {
-                "receiver_id": resolve_token_id(token)?,
-                "actions": [
-                    {
-                        "method_name": "ft_transfer",
-                        "args": json_to_base64(&serde_json::json!({
-                            "receiver_id": deposit_address,
-                            "amount": amount_in,
-                        }))?,
-                        "deposit": "1",
-                        "gas": FT_TRANSFER_GAS,
-                    }
-                ]
-            }
-        }),
-    };
-
-    let network_fee = compute_network_fee(quote);
-    let signature = quote
-        .get("signature")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let description = encode_to_markdown(&[
-        ("proposal_action", "payment-transfer"),
-        ("notes", notes),
-        ("recipient", receiver),
-        ("destinationNetwork", destination_network),
-        ("networkFee", network_fee.as_deref().unwrap_or("")),
-        ("depositAddress", deposit_address),
-        ("signature", signature),
-    ]);
-
-    tracing::info!(
-        target: "near_teach_me",
-        parent: &tracing::Span::none(),
-        "Public intents transfer: proposal sends amountIn={} of {} to 1Click deposit address {}; \
-         1Click watches that address and delivers the requested amount to {} on {}.",
-        amount_in,
-        token.symbol,
-        deposit_address,
-        receiver,
-        destination_network
-    );
-
-    Ok((description, kind))
-}
-
-/// 1Click fee shown in the proposal description: amountIn - amountOut using the
-/// formatted (human) values, mirrors the web app's `computeQuoteNetworkFee`.
-fn compute_network_fee(quote: &serde_json::Value) -> Option<String> {
-    let amount_in: f64 = quote
-        .pointer("/quote/amountInFormatted")
-        .and_then(|v| v.as_str())?
-        .parse()
-        .ok()?;
-    let amount_out: f64 = quote
-        .pointer("/quote/amountOutFormatted")
-        .and_then(|v| v.as_str())?
-        .parse()
-        .ok()?;
-    let fee = amount_in - amount_out;
-    if fee > 0.0 {
-        Some(format!("{}", (fee * 1e6).round() / 1e6))
-    } else {
-        None
-    }
-}
-
 fn json_to_base64(value: &serde_json::Value) -> color_eyre::eyre::Result<String> {
     Ok(base64::Engine::encode(
         &base64::engine::general_purpose::STANDARD,
@@ -1342,20 +1028,18 @@ fn json_to_base64(value: &serde_json::Value) -> color_eyre::eyre::Result<String>
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::types::TokenResidency;
 
-    pub(crate) fn token(
-        symbol: &str,
-        residency: TokenResidency,
-        contract_id: Option<&str>,
-    ) -> SimplifiedToken {
+    /// A row of the confidential balance on `chain`, e.g. "Ethereum".
+    pub(crate) fn token(symbol: &str, chain: &str, contract_id: Option<&str>) -> SimplifiedToken {
         SimplifiedToken {
             id: symbol.to_lowercase(),
             contract_id: contract_id.map(|s| s.to_string()),
             lockup_instance_id: None,
             ft_lockup_schedule: None,
-            residency,
-            network: "near".to_string(),
-            chain_name: "NEAR".to_string(),
+            residency: TokenResidency::Intents,
+            network: chain.to_lowercase(),
+            chain_name: chain.to_string(),
             symbol: symbol.to_string(),
             balance: crate::types::Balance::Standard {
                 total: "0".to_string(),
@@ -1369,90 +1053,91 @@ pub(crate) mod tests {
         }
     }
 
+    /// Shaped like a real treasury's confidential balance.
     fn sample_assets() -> Vec<SimplifiedToken> {
-        vec![
-            token("NEAR", TokenResidency::Near, None),
-            token("NEAR", TokenResidency::Intents, Some("nep141:wrap.near")),
-            token("USDT", TokenResidency::Ft, Some("usdt.tether-token.near")),
+        let mut assets = vec![
+            token("NEAR", "NEAR", Some("nep141:wrap.near")),
+            token("ETH", "Ethereum", Some("nep141:eth.omft.near")),
+            token("ETH", "Base", Some("nep141:base.omft.near")),
+            token("ETH", "Arbitrum", Some("nep141:arb.omft.near")),
+            token("USDC", "NEAR", Some("nep141:usdc.near")),
             token(
                 "USDT",
-                TokenResidency::Intents,
-                Some("nep141:usdt.tether-token.near"),
+                "BNB Smart Chain",
+                Some("nep245:v2_1.omni.hot.tg:56_2CMM"),
             ),
-            token("USDC", TokenResidency::Intents, Some("nep141:usdc.near")),
-            token("NEAR", TokenResidency::Staked, None),
-        ]
+            token("USDT", "NEAR", Some("nep141:usdt.tether-token.near")),
+        ];
+        // The backend's short network keys differ from the chain names.
+        assets[1].network = "eth".to_string();
+        assets[3].network = "arb".to_string();
+        assets[5].network = "bsc".to_string();
+        assets
     }
 
     #[test]
-    fn resolve_token_unique_symbol() {
+    fn plain_symbols_resolve_when_held_on_one_network() {
         let assets = sample_assets();
-        let t = resolve_token(&assets, "usdc").unwrap();
-        assert_eq!(t.residency, TokenResidency::Intents);
-    }
-
-    #[test]
-    fn resolve_token_ambiguous_symbol_errors_with_selectors() {
-        let assets = sample_assets();
-        let err = resolve_token(&assets, "USDT").unwrap_err().to_string();
-        assert!(err.contains("USDT@ft"), "got: {err}");
-        assert!(err.contains("USDT@intents"), "got: {err}");
-    }
-
-    #[test]
-    fn resolve_token_by_flavor() {
-        let assets = sample_assets();
+        assert_eq!(resolve_token(&assets, "near").unwrap().symbol, "NEAR");
+        assert_eq!(resolve_token(&assets, "USDC").unwrap().chain_name, "NEAR");
+        // As written by 0.2.5 and older.
         assert_eq!(
-            resolve_token(&assets, "USDT@ft").unwrap().residency,
-            TokenResidency::Ft
-        );
-        assert_eq!(
-            resolve_token(&assets, "usdt@intents").unwrap().residency,
-            TokenResidency::Intents
-        );
-        assert_eq!(
-            resolve_token(&assets, "NEAR@near").unwrap().residency,
-            TokenResidency::Near
+            resolve_token(&assets, "NEAR@intents").unwrap().symbol,
+            "NEAR"
         );
     }
 
     #[test]
-    fn resolve_token_by_contract_id() {
+    fn symbols_held_on_several_networks_need_the_network() {
         let assets = sample_assets();
-        let t = resolve_token(&assets, "nep141:usdc.near").unwrap();
-        assert_eq!(t.symbol, "USDC");
-        let t = resolve_token(&assets, "usdc.near").unwrap();
-        assert_eq!(t.symbol, "USDC");
-        // Same contract backs both the Ft and the Intents USDT rows →
-        // ambiguous, must list flavor selectors.
-        let err = resolve_token(&assets, "usdt.tether-token.near")
-            .unwrap_err()
-            .to_string();
+        let err = resolve_token(&assets, "ETH").unwrap_err().to_string();
         assert!(
-            err.contains("USDT@ft") && err.contains("USDT@intents"),
+            err.contains("ETH@ethereum, ETH@base, ETH@arbitrum"),
             "got: {err}"
         );
+        for (query, chain) in [
+            ("ETH@ethereum", "Ethereum"),
+            ("eth@eth", "Ethereum"),
+            ("ETH@arb", "Arbitrum"),
+            ("USDT@bsc", "BNB Smart Chain"),
+            ("USDT@bnb-smart-chain", "BNB Smart Chain"),
+            ("USDT@near", "NEAR"),
+        ] {
+            assert_eq!(
+                resolve_token(&assets, query).unwrap().chain_name,
+                chain,
+                "{query}"
+            );
+        }
     }
 
     #[test]
-    fn resolve_token_ignores_staked_and_unknown() {
+    fn contract_ids_resolve_and_unknown_tokens_point_to_the_web_app() {
         let assets = sample_assets();
-        assert!(resolve_token(&assets, "NEAR@staked").is_err());
-        assert!(resolve_token(&assets, "DOGE").is_err());
+        assert_eq!(
+            resolve_token(&assets, "base.omft.near").unwrap().chain_name,
+            "Base"
+        );
+        assert_eq!(
+            resolve_token(&assets, "nep141:usdc.near").unwrap().symbol,
+            "USDC"
+        );
+        for query in ["DOGE", "ETH@solana", "USDT@ft"] {
+            let err = resolve_token(&assets, query).unwrap_err().to_string();
+            assert!(err.contains("web app"), "{query}: {err}");
+        }
+        assert!(resolve_token(&[], "NEAR").is_err());
     }
 
     #[test]
-    fn token_selector_prefers_shortest_unambiguous_form() {
+    fn every_selector_resolves_back_to_its_token() {
         let assets = sample_assets();
-        let sendable: Vec<&SimplifiedToken> = assets.iter().filter(|t| is_sendable(t)).collect();
-        assert_eq!(token_selector(sendable[4], &sendable), "USDC");
-        assert_eq!(token_selector(sendable[2], &sendable), "USDT@ft");
-        assert_eq!(token_selector(sendable[0], &sendable), "NEAR@near");
-        // Every selector must resolve back to the same token.
-        for t in &sendable {
-            let selector = token_selector(t, &sendable);
+        let held: Vec<&SimplifiedToken> = assets.iter().collect();
+        assert_eq!(token_selector(held[0], &held), "NEAR");
+        assert_eq!(token_selector(held[5], &held), "USDT@bnb-smart-chain");
+        for t in &held {
+            let selector = token_selector(t, &held);
             let resolved = resolve_token(&assets, &selector).unwrap();
-            assert_eq!(resolved.residency, t.residency, "selector {selector}");
             assert_eq!(resolved.contract_id, t.contract_id, "selector {selector}");
         }
     }
@@ -1468,32 +1153,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn origin_asset_and_token_id_key_off_residency() {
-        // Native NEAR by residency, regardless of other rows sharing the symbol.
-        let native = token("NEAR", TokenResidency::Near, None);
-        assert_eq!(resolve_origin_asset(&native).unwrap(), "nep141:wrap.near");
-        assert_eq!(resolve_token_id(&native).unwrap(), "");
-
-        // A wrapped-NEAR FT row also labeled "NEAR" must keep its contract.
-        let wnear = token("NEAR", TokenResidency::Ft, Some("wrap.near"));
+    fn origin_asset_is_the_intents_asset_id() {
+        let wnear = token("NEAR", "NEAR", Some("wrap.near"));
         assert_eq!(resolve_origin_asset(&wnear).unwrap(), "nep141:wrap.near");
-        assert_eq!(resolve_token_id(&wnear).unwrap(), "wrap.near");
-
-        // nep245 ids pass through unchanged.
         let omni = token(
             "USDT",
-            TokenResidency::Intents,
+            "BNB Smart Chain",
             Some("nep245:v2_1.omni.hot.tg:56_2CMM"),
         );
         assert_eq!(
             resolve_origin_asset(&omni).unwrap(),
             "nep245:v2_1.omni.hot.tg:56_2CMM"
         );
-
-        // Missing contract on a non-native token is an error, not wrap.near.
-        let broken = token("USDT", TokenResidency::Ft, None);
-        assert!(resolve_origin_asset(&broken).is_err());
-        assert!(resolve_token_id(&broken).is_err());
+        assert!(resolve_origin_asset(&token("USDT", "NEAR", None)).is_err());
     }
 
     #[test]

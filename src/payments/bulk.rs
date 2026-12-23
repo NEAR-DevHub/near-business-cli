@@ -7,13 +7,13 @@
 
 use std::sync::Arc;
 
-use super::{NETWORK_NEAR_DIRECT, PaymentNetwork, PaymentTokenContext};
+use super::{NETWORK_NEAR, PaymentNetwork, PaymentTokenContext};
 use crate::amounts::{Decimal, format_units, pow10};
 use crate::api::ApiClient;
 use crate::config::TreasuryContext;
 use crate::proposal::ProposalRequest;
 use crate::recipient::{Destination, validate_recipient};
-use crate::types::{BulkLegQuote, BulkPrepareResponse, SimplifiedToken, TokenResidency};
+use crate::types::{BulkLegQuote, BulkPrepareResponse, SimplifiedToken};
 use colored::Colorize;
 use num_bigint::BigUint;
 
@@ -31,7 +31,7 @@ const MAX_REQUOTES: usize = 3;
 #[interactive_clap(output_context = BulkTokenContext)]
 pub struct BulkPayment {
     #[interactive_clap(skip_default_input_arg)]
-    /// Token to send to every recipient: a symbol (USDT), symbol@flavor (USDT@intents), or a contract id
+    /// Token to send to every recipient: a symbol (USDT), symbol@network when the treasury holds it on several (USDT@ethereum), or a contract id
     token: String,
     #[interactive_clap(named_arg)]
     /// CSV file with the recipients
@@ -40,9 +40,7 @@ pub struct BulkPayment {
 
 impl BulkPayment {
     fn input_token(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
-        super::prompt_treasury_token(context, "Select token to send:", |t| {
-            t.residency == TokenResidency::Intents
-        })
+        super::prompt_treasury_token(context, "Select token to send:")
     }
 }
 
@@ -57,7 +55,6 @@ impl BulkTokenContext {
         let api = ApiClient::new(&previous_context.config);
         let treasury_id = previous_context.treasury_id.clone();
         let context = PaymentTokenContext::load(previous_context, &scope.token)?;
-        context.require_intents_token()?;
 
         let setup_url = format!(
             "{}/{treasury_id}/send/bulk-payment",
@@ -155,7 +152,7 @@ impl BulkToNetworkContext {
         // `None` for near.com.
         let network = match &destination {
             PaymentNetwork::Chain(network) => Some(network),
-            PaymentNetwork::NearCom | PaymentNetwork::NearDirect => None,
+            PaymentNetwork::NearCom => None,
         };
 
         let payments =
@@ -164,7 +161,7 @@ impl BulkToNetworkContext {
             })?;
 
         let mut fee_pad = match network {
-            Some(network) if !network.name.eq_ignore_ascii_case(NETWORK_NEAR_DIRECT) => {
+            Some(network) if !network.name.eq_ignore_ascii_case(NETWORK_NEAR) => {
                 estimate_network_fee(
                     &api,
                     &origin_asset,
@@ -616,7 +613,7 @@ mod tests {
     use crate::recipient::Blockchain;
 
     fn usdc() -> SimplifiedToken {
-        crate::payments::tests::token("USDC", TokenResidency::Intents, Some("nep141:usdc.near"))
+        crate::payments::tests::token("USDC", "near", Some("nep141:usdc.near"))
     }
 
     fn parse(csv: &str) -> Result<Vec<Payment>, Vec<String>> {

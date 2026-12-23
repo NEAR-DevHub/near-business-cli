@@ -193,6 +193,7 @@ impl ApiClient {
             .wrap_err("Failed to parse treasury policy response")
     }
 
+    /// The treasury's confidential balance.
     #[tracing::instrument(name = "Fetching assets ...", skip_all)]
     pub fn get_assets(&self, account_id: &str) -> Result<Vec<SimplifiedToken>> {
         let resp = self
@@ -205,7 +206,15 @@ impl ApiClient {
             let body = resp.text().unwrap_or_default();
             return Err(eyre!("Get assets failed ({}): {}", status, body));
         }
-        resp.json().wrap_err("Failed to parse assets response")
+        let assets: Vec<SimplifiedToken> =
+            resp.json().wrap_err("Failed to parse assets response")?;
+        // The CLI works with the confidential balance only. Public balances
+        // (native NEAR, NEAR-chain tokens, staking, lockups) are managed in
+        // the web app.
+        Ok(assets
+            .into_iter()
+            .filter(|token| token.residency == TokenResidency::Intents)
+            .collect())
     }
 
     /// Every matching proposal. The endpoint can also page (`page` from 0 and

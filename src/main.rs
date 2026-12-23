@@ -142,7 +142,8 @@ fn main() -> color_eyre::eyre::Result<()> {
     let near_config = near_cli_rs::config::Config::get_config_toml()?;
 
     let args: Vec<String> = std::env::args().collect();
-    let args = match legacy::translate(&args) {
+    let translated = legacy::translate(&args).map_err(|error| color_eyre::eyre::eyre!(error))?;
+    let args = match translated {
         Some(current) => {
             eprintln!(
                 "{} this command form is deprecated. Use:\n  near-business {}\n",

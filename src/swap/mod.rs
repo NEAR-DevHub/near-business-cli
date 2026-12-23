@@ -16,7 +16,7 @@ use crate::payments::{
     self, PaymentTokenContext, prompt_amount_of, prompt_positive_number, split_amount,
 };
 use crate::proposal::ProposalRequest;
-use crate::types::{BridgeNetwork, Policy, SimplifiedToken, TokenResidency};
+use crate::types::{BridgeNetwork, Policy, SimplifiedToken};
 use colored::Colorize;
 use limit::{AmountSide, OrderSide, format_price, order_side, order_terms, price_of};
 use num_bigint::BigUint;
@@ -113,10 +113,6 @@ pub struct SwapPair {
     sell: SimplifiedToken,
     sell_asset: String,
     receive: BridgeNetwork,
-}
-
-fn is_sellable(token: &SimplifiedToken) -> bool {
-    token.residency == TokenResidency::Intents
 }
 
 fn prompt_receive_token(config: &NearBusinessConfig) -> color_eyre::eyre::Result<Option<String>> {
@@ -386,7 +382,6 @@ fn load_sell_token(
     token: &str,
 ) -> color_eyre::eyre::Result<PaymentTokenContext> {
     let context = PaymentTokenContext::load(context, token)?;
-    context.require_intents_token()?;
     Ok(context)
 }
 
@@ -422,7 +417,7 @@ impl SellAmount {
     }
 
     fn prompt(context: &TreasuryContext) -> color_eyre::eyre::Result<Option<String>> {
-        let token = payments::prompt_treasury_token(context, "Select token to sell:", is_sellable)?;
+        let token = payments::prompt_treasury_token(context, "Select token to sell:")?;
         prompt_amount_of(token)
     }
 }
@@ -608,7 +603,7 @@ macro_rules! swap_command {
             #[interactive_clap(output_context = BySellingContext)]
             pub struct BySelling {
                 #[interactive_clap(skip_default_input_arg)]
-                /// Token to sell: a symbol (NEAR) or a contract id
+                /// Token to sell: a symbol (NEAR), symbol@network when the treasury holds it on several (USDT@ethereum), or a contract id
                 token: String,
                 $(
                     #[interactive_clap(named_arg)]
@@ -621,11 +616,7 @@ macro_rules! swap_command {
                 fn input_token(
                     context: &ReceiveAmount,
                 ) -> color_eyre::eyre::Result<Option<String>> {
-                    payments::prompt_treasury_token(
-                        &context.context,
-                        "Select token to sell:",
-                        is_sellable,
-                    )
+                    payments::prompt_treasury_token(&context.context, "Select token to sell:")
                 }
             }
 

@@ -10,7 +10,7 @@ const USDC_HYPERLIQUID_QUOTE_ID: &str =
     "1cs_v1:hypercore:erc20:0xb88339cb7199b77e23db6e890353e22632ba630f";
 
 /// Catalog name of a network, compacted, with common short names expanded.
-fn canonical_network(name: &str) -> String {
+pub(crate) fn canonical_network(name: &str) -> String {
     let compact = compact_chain_key(name);
     match compact.as_str() {
         "eth" => "ethereum",

@@ -35,6 +35,8 @@ near-business auth login
 near-business treasury list
 ```
 
+The CLI works with the confidential balance only: `assets` lists it, and payments, swaps and bulk payments spend from it. Public balances, such as NEAR held directly by the treasury account, are managed in the web app.
+
 Run `near-business` with no arguments for an interactive menu, or `near-business --help` for all commands.
 
 After each interactive run the CLI prints the equivalent one-line command ("Your console command: …"), so you can reuse it in scripts.
@@ -165,7 +167,7 @@ near-business payments <treasury> send '<amount> <token>' to-network <network> t
   network-config mainnet sign-with-access-key-file <key-file> send
 ```
 
-- `'<amount> <token>'`: what the recipient receives, in whole tokens, e.g. `'0.1 NEAR'` or `'250 USDC'`. The token is a symbol from `near-business assets <treasury>`. If the treasury holds the same symbol in several forms, add the form: `'1 NEAR@near'`, `'5 USDT@intents'`, `'5 USDT@ft'`. A token contract id also works.
+- `'<amount> <token>'`: what the recipient receives, in whole tokens, e.g. `'0.1 NEAR'` or `'250 USDC'`. The token is a symbol from `near-business assets <treasury>`. If the treasury holds the symbol on several networks, add the network: `'5 USDT@ethereum'`, `'0.1 ETH@base'`. A token contract id also works.
 - `to-network` and `to-recipient`:
   - `near.com`: the recipient's NEAR Intents (near.com) balance. Write the recipient as `nearcom:<account>`, e.g. `nearcom:alice.near`.
   - `near`: a NEAR account, e.g. `alice.near`.
@@ -240,7 +242,7 @@ near-business requests <treasury> reject <request-id> network-config mainnet sig
 
 ### Commands from version 0.2.5 and older
 
-`payments <treasury> send <token> details <amount> …` and `address-book <treasury> add <name> <address> <network>` still work. They print a warning with the current form; switch to it.
+`payments <treasury> send <token> details <amount> …` and `address-book <treasury> add <name> <address> <network>` still work. They print a warning with the current form; switch to it. Old commands that pay from a public balance (`NEAR@near`, `USDT@ft`) are refused: public balances are managed in the web app.
 
 ### Troubleshooting
 
