@@ -247,22 +247,22 @@ impl SwapPair {
     }
 
     fn print_quote(&self, amounts: &QuoteAmounts, side: AmountSide) {
-        tracing::info!("  Sell:     {}", self.sell_text(&amounts.pay.digits).cyan());
-        tracing::info!(
+        out!("  Sell:     {}", self.sell_text(&amounts.pay.digits).cyan());
+        out!(
             "  Receive:  {}",
             self.receive_text(&amounts.get.digits).cyan()
         );
         if side == AmountSide::Sell && amounts.min_get < amounts.get.digits {
-            tracing::info!("  At least: {}", self.receive_text(&amounts.min_get));
+            out!("  At least: {}", self.receive_text(&amounts.min_get));
         }
         if side == AmountSide::Receive && amounts.expected_pay < amounts.pay.digits {
-            tracing::info!(
+            out!(
                 "  Expected: {} (up to the amount above if the price moves)",
                 self.sell_text(&amounts.expected_pay)
             );
         }
         if let Some(price) = self.quoted_price(amounts) {
-            tracing::info!(
+            out!(
                 "  Price:    {} (fees included)",
                 self.price_text(&format_price(price))
             );
@@ -717,7 +717,7 @@ fn parse_price(input: &str, pair: &SwapPair) -> color_eyre::eyre::Result<Decimal
 
 fn print_current_price(order: SwapOrder) -> color_eyre::eyre::Result<SwapOrder> {
     let amounts = order.dry_quote(DEFAULT_SLIPPAGE_BPS)?;
-    tracing::info!("{}", "Swap at the current price".bold());
+    out!("{}", "Swap at the current price".bold());
     order.pair.print_quote(&amounts, order.amount_side);
     Ok(order)
 }
@@ -764,7 +764,7 @@ impl MaxPriceDeviationContext {
     ) -> color_eyre::eyre::Result<Self> {
         let slippage_bps = parse_price_deviation(&scope.percentage)?;
         let amounts = order.dry_quote(slippage_bps)?;
-        tracing::info!("{}", "Swap at the current price".bold());
+        out!("{}", "Swap at the current price".bold());
         order.pair.print_quote(&amounts, order.amount_side);
         payments::warn_low_balance(&order.pair.sell, &amounts.pay.digits);
         Ok(Self {
@@ -926,18 +926,18 @@ impl AtPriceContext {
             OrderSide::Sell => ("Sell", "above"),
             OrderSide::Buy => ("Buy", "below"),
         };
-        tracing::info!(
+        out!(
             "{}",
             format!("{action} {base} at or {bound} {price} {quote}").bold()
         );
-        tracing::info!("  Sell:          {}", pair.sell_text(&terms.pay).cyan());
-        tracing::info!("  Receive:       {}", pair.receive_text(&terms.get).cyan());
-        tracing::info!("  Your price:    {}", pair.price_text(&price.to_string()));
+        out!("  Sell:          {}", pair.sell_text(&terms.pay).cyan());
+        out!("  Receive:       {}", pair.receive_text(&terms.get).cyan());
+        out!("  Your price:    {}", pair.price_text(&price.to_string()));
         // The order stands without a current price, so failing to read it is
         // not an error.
         match order.market_price() {
             Some(market) => {
-                tracing::info!(
+                out!(
                     "  Current price: {} (fees included)",
                     pair.price_text(&format_price(market))
                 );
@@ -946,7 +946,7 @@ impl AtPriceContext {
             None => tracing::warn!("  Current price: not available"),
         }
         let expires = chrono::Utc::now() + chrono::Duration::seconds(resting_seconds);
-        tracing::info!(
+        out!(
             "  Expires:       {} ({duration} from now, not from the approval)",
             expires.format("%Y-%m-%d %H:%M UTC")
         );
@@ -1034,7 +1034,7 @@ fn print_price_note(side: OrderSide, base: &str, price: f64, market: f64) {
     let percent = (price - market) / market * 100.0;
     let distance = format!("{:.1}%", percent.abs());
     if percent.abs() < 0.15 {
-        tracing::info!("  This order swaps at the current price as soon as it's approved.");
+        out!("  This order swaps at the current price as soon as it's approved.");
         return;
     }
     let is_gain = (side == OrderSide::Sell) == (percent > 0.0);
@@ -1052,7 +1052,7 @@ fn print_price_note(side: OrderSide, base: &str, price: f64, market: f64) {
         OrderSide::Sell => "rises",
         OrderSide::Buy => "drops",
     };
-    tracing::info!("  This order waits until {base} {moves} {distance}.");
+    out!("  This order waits until {base} {moves} {distance}.");
     if percent.abs() > 25.0 {
         tracing::warn!(
             "{}",

@@ -34,10 +34,10 @@ impl MembersContext {
         let api = ApiClient::new(&previous_context.config);
         let policy = api.get_treasury_policy(treasury_id)?;
 
-        tracing::info!("{}", format!("Members of {}", treasury_id).cyan().bold());
+        out!("{}", format!("Members of {}", treasury_id).cyan().bold());
 
         for role in crate::roles::sorted_roles(&policy.roles) {
-            tracing::info!(
+            out!(
                 "{}",
                 format!("Role: {}", crate::roles::role_display_name(&role.name))
                     .green()
@@ -49,21 +49,21 @@ impl MembersContext {
                     if let Some(serde_json::Value::Array(members)) = obj.get("Group") {
                         for member in members {
                             if let serde_json::Value::String(account) = member {
-                                tracing::info!("  {}", account);
+                                out!("  {}", account);
                             }
                         }
                         if members.is_empty() {
-                            tracing::info!("  {}", "(no members)".dimmed());
+                            out!("  {}", "(no members)".dimmed());
                         }
                     } else if obj.contains_key("Everyone") {
-                        tracing::info!("  {}", "(everyone)".dimmed());
+                        out!("  {}", "(everyone)".dimmed());
                     }
                 }
                 serde_json::Value::String(s) if s == "Everyone" => {
-                    tracing::info!("  {}", "(everyone)".dimmed());
+                    out!("  {}", "(everyone)".dimmed());
                 }
                 _ => {
-                    tracing::info!("  {}", "(unknown role kind)".dimmed());
+                    out!("  {}", "(unknown role kind)".dimmed());
                 }
             }
         }

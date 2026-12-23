@@ -4,6 +4,14 @@ use color_eyre::owo_colors::OwoColorize;
 use interactive_clap::ToCliArgs;
 use strum::{EnumDiscriminants, EnumIter, EnumMessage};
 
+/// Prints a command's result to standard output, so scripts can capture it.
+/// Progress, warnings and errors go to standard error through `tracing`.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        tracing_indicatif::suspend_tracing_indicatif(|| println!($($arg)*))
+    };
+}
+
 mod address_book;
 mod amounts;
 mod api;

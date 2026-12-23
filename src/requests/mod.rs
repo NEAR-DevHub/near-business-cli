@@ -162,39 +162,39 @@ impl RequestsViewContext {
         let api = ApiClient::new(&previous_context.config);
         let proposal = api.get_proposal(treasury_id, scope.proposal_id)?;
 
-        tracing::info!("{}", format!("Proposal #{}", proposal.id).cyan().bold());
-        tracing::info!("Status:      {}", format_status(&proposal.status));
-        tracing::info!("Proposer:    {}", proposal.proposer);
-        tracing::info!("Description: {}", proposal.description);
-        tracing::info!(
+        out!("{}", format!("Proposal #{}", proposal.id).cyan().bold());
+        out!("Status:      {}", format_status(&proposal.status));
+        out!("Proposer:    {}", proposal.proposer);
+        out!("Description: {}", proposal.description);
+        out!(
             "Submitted:   {}",
             format_submission_time(&proposal.submission_time)
         );
 
         print_details(&api, treasury_id, &proposal);
 
-        tracing::info!("{}", "Kind:".bold());
-        tracing::info!(
+        out!("{}", "Kind:".bold());
+        out!(
             "{}",
             serde_json::to_string_pretty(&proposal.kind).unwrap_or_default()
         );
 
         if !proposal.votes.is_empty() {
-            tracing::info!("{}", "Votes:".bold());
+            out!("{}", "Votes:".bold());
             for (voter, vote) in &proposal.votes {
                 let vote_str = match vote {
                     crate::types::Vote::Approve => "Approve".green().to_string(),
                     crate::types::Vote::Reject => "Reject".red().to_string(),
                     crate::types::Vote::Remove => "Remove".yellow().to_string(),
                 };
-                tracing::info!("  {} → {}", voter, vote_str);
+                out!("  {} → {}", voter, vote_str);
             }
         }
 
         if !proposal.vote_counts.is_empty() {
-            tracing::info!("{}", "Vote counts by role:".bold());
+            out!("{}", "Vote counts by role:".bold());
             for (role, counts) in &proposal.vote_counts {
-                tracing::info!(
+                out!(
                     "  {}: {}",
                     crate::roles::role_display_name(role),
                     format_vote_counts(counts)
@@ -596,12 +596,12 @@ fn print_details(api: &ApiClient, treasury_id: &str, proposal: &crate::types::Pr
         crate::config::APP_BASE_URL,
         proposal.id
     );
-    tracing::info!(
+    out!(
         "{}",
         "Confidential details (from Near Business; on chain the request only signs a hash):".bold()
     );
     for line in details::lines(&decoded, &url) {
-        tracing::info!("{line}");
+        out!("{line}");
     }
 }
 

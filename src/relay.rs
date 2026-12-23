@@ -92,15 +92,15 @@ fn report(
     let requests_url = format!("{}/{}/requests", crate::config::APP_BASE_URL, treasury_id);
     match reply {
         RelayReply::Succeeded { proposal_ids } => {
-            tracing::info!(
+            out!(
                 "{} Delegate action relayed successfully!",
                 "✓".green().bold()
             );
             match voted_on.or(proposal_ids.last().copied()) {
                 Some(id) => {
-                    tracing::info!("View proposal: {}", format!("{requests_url}/{id}").cyan());
+                    out!("View proposal: {}", format!("{requests_url}/{id}").cyan());
                 }
-                None => tracing::info!("View treasury: {}", requests_url.cyan()),
+                None => out!("View treasury: {}", requests_url.cyan()),
             }
             Ok(())
         }

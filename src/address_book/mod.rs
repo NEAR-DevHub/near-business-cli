@@ -241,7 +241,7 @@ impl AddressBookAddressContext {
 
         api.create_address_book_entries(&context.treasury_id, vec![entry])?;
 
-        tracing::info!(
+        out!(
             "{} Added {} ({}) to address book",
             "✓".green().bold(),
             name.cyan(),
@@ -304,7 +304,7 @@ impl AddressBookRemoveContext {
 
         api.delete_address_book_entries(vec![id])?;
 
-        tracing::info!("{} Entry removed", "✓".green().bold());
+        out!("{} Entry removed", "✓".green().bold());
 
         Ok(Self)
     }

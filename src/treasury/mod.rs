@@ -100,23 +100,23 @@ impl TreasuryInfoContext {
         let api = ApiClient::new(&previous_context.config);
         let config = api.get_treasury_config(&scope.treasury_id)?;
 
-        tracing::info!(
+        out!(
             "{}",
             format!("Treasury: {}", scope.treasury_id).cyan().bold()
         );
-        tracing::info!("Name:           {}", config.name.as_deref().unwrap_or("-"));
-        tracing::info!(
+        out!("Name:           {}", config.name.as_deref().unwrap_or("-"));
+        out!(
             "Purpose:        {}",
             config.purpose.as_deref().unwrap_or("-")
         );
-        tracing::info!(
+        out!(
             "Confidential:   {}",
             if config.is_confidential { "yes" } else { "no" }
         );
 
         match api.get_treasury_policy(&scope.treasury_id) {
             Ok(policy) => {
-                tracing::info!("{}", "Roles:".bold());
+                out!("{}", "Roles:".bold());
                 for role in crate::roles::sorted_roles(&policy.roles) {
                     let member_count = match &role.kind {
                         serde_json::Value::Object(obj) => {
@@ -129,7 +129,7 @@ impl TreasuryInfoContext {
                         serde_json::Value::String(s) => s.clone(),
                         _ => "unknown".to_string(),
                     };
-                    tracing::info!(
+                    out!(
                         "  {} ({})",
                         crate::roles::role_display_name(&role.name).green(),
                         member_count
@@ -137,22 +137,22 @@ impl TreasuryInfoContext {
                 }
 
                 if let Some(bond) = &policy.proposal_bond {
-                    tracing::info!("Proposal bond:  {} yoctoNEAR", bond);
+                    out!("Proposal bond:  {} yoctoNEAR", bond);
                 }
                 if let Some(period) = &policy.proposal_period {
                     match period.parse::<u64>() {
                         Ok(nanos) => {
                             let days = nanos / (1_000_000_000 * 60 * 60 * 24);
-                            tracing::info!("Proposal period: {} days", days);
+                            out!("Proposal period: {} days", days);
                         }
                         Err(_) => {
-                            tracing::info!("Proposal period: unknown (invalid value: {})", period);
+                            out!("Proposal period: unknown (invalid value: {})", period);
                         }
                     }
                 }
             }
             Err(e) => {
-                tracing::info!("{}", format!("Could not fetch policy: {}", e).dimmed());
+                out!("{}", format!("Could not fetch policy: {}", e).dimmed());
             }
         }
 

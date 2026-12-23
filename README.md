@@ -79,7 +79,7 @@ Before a request:
 
 After a request:
 
-- **Check the exit code.** `0` means it worked. Tables go to standard output, messages and errors to standard error.
+- **Check the exit code.** `0` means it worked. Results (tables, details, addresses, the link to a new request) go to standard output; progress, warnings and errors go to standard error. `auth whoami` exits with an error when the account is not signed in or its session has expired, so a script can check it before anything else.
 - **Never blindly retry.** `Relay failed, nothing was changed` is safe to retry once the reason is fixed. `Result unknown` is not: look in `requests <treasury> pending` first, or the same request could be created twice.
 - **Give the user the link.** Every new request prints `View proposal: <url>`. Say that nothing moves until enough members approve it.
 

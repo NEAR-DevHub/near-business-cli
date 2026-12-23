@@ -227,20 +227,20 @@ impl BulkToNetworkContext {
             })?;
         let amount =
             |units: &BigUint| format!("{} {}", format_units(units, token.decimals), token.symbol);
-        tracing::info!(
+        out!(
             "Bulk payment to {} recipients on {}",
             payments.len().to_string().cyan(),
             destination.name().cyan()
         );
         for payment in &payments {
-            tracing::info!(
+            out!(
                 "  {} → {}",
                 amount(&payment.amount).cyan(),
                 payment.recipient
             );
         }
-        tracing::info!("  Recipients receive:  {}", amount(&total));
-        tracing::info!(
+        out!("  Recipients receive:  {}", amount(&total));
+        out!(
             "  Treasury pays:       {} (fees included)",
             amount(&charged).cyan()
         );

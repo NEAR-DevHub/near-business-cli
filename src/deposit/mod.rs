@@ -116,13 +116,13 @@ impl DepositNetworkContext {
         let symbol = catalog::asset_symbol(&asset);
 
         if scope.network.trim().eq_ignore_ascii_case(NETWORK_NEAR_COM) {
-            tracing::info!(
+            out!(
                 "{}",
                 format!("Deposit {symbol} to {treasury_id} from near.com")
                     .cyan()
                     .bold()
             );
-            tracing::info!(
+            out!(
                 "Address:  {}",
                 format!("{NEAR_COM_ADDRESS_PREFIX}{treasury_id}").green()
             );
@@ -153,16 +153,16 @@ impl DepositNetworkContext {
             "amount": network.min_deposit_amount,
         }))?;
 
-        tracing::info!(
+        out!(
             "{}",
             format!("Deposit {symbol} to {treasury_id} on {}", network.name)
                 .cyan()
                 .bold()
         );
-        tracing::info!("Address:  {}", deposit.address.green());
+        out!("Address:  {}", deposit.address.green());
         let memo = deposit.memo.as_deref().filter(|memo| !memo.is_empty());
         if let Some(memo) = memo {
-            tracing::info!("Memo:     {}", memo.green());
+            out!("Memo:     {}", memo.green());
         }
         if let Some(minimum) = deposit
             .min_amount
@@ -171,12 +171,12 @@ impl DepositNetworkContext {
             .map(|raw| crate::amounts::format_units(&raw, network.decimals))
             .filter(|minimum| minimum != "0")
         {
-            tracing::info!("Minimum:  {} {}", minimum, symbol);
+            out!("Minimum:  {} {}", minimum, symbol);
         }
         if let Some(seconds) = deposit.time_estimate_sec {
-            tracing::info!("Arrives:  in about {} min", seconds.div_ceil(60).max(1));
+            out!("Arrives:  in about {} min", seconds.div_ceil(60).max(1));
         }
-        tracing::info!(
+        tracing::warn!(
             "{}",
             format!(
                 "Only send {symbol} on the {} network. Other assets or networks will be lost.",
@@ -185,7 +185,7 @@ impl DepositNetworkContext {
             .yellow()
         );
         if memo.is_some() {
-            tracing::info!(
+            tracing::warn!(
                 "{}",
                 "Include the memo, or the deposit may be permanently lost.".yellow()
             );

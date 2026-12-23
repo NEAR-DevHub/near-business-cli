@@ -220,7 +220,7 @@ impl ToFileContext {
             return Err(e);
         }
 
-        tracing::info!(
+        out!(
             "{} Saved transactions of {} from {from} to {to} (UTC) to {}",
             "✓".green().bold(),
             context.treasury_id,
